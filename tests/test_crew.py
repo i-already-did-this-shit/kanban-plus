@@ -90,20 +90,18 @@ class CrewTest(unittest.TestCase):
         self._crew()
         os.environ["HERMES_KANBAN_BOARD"] = "default"
         try:
-            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})  # allowed
+            # A chat session's "current board" alone must NOT satisfy the requirement.
+            with self.assertRaises(PermissionError) as ctx:
+                crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
+            self.assertIn("board is required", str(ctx.exception))
+            # A worker acting on its own card carries BOTH variables, and that is a real context.
+            os.environ["HERMES_KANBAN_TASK"] = "t_1"
+            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
             with self.assertRaises(PermissionError):
                 crew.guard_tool_call("kanban_create", {"assignee": "outsider"})
         finally:
             os.environ.pop("HERMES_KANBAN_BOARD", None)
-
-    def test_board_falls_back_to_env(self):
-        self._crew()
-        os.environ["HERMES_KANBAN_BOARD"] = "default"
-        try:
-            with self.assertRaises(PermissionError):
-                crew.guard_tool_call("kanban_create", {"assignee": "outsider"})
-        finally:
-            os.environ.pop("HERMES_KANBAN_BOARD", None)
+            os.environ.pop("HERMES_KANBAN_TASK", None)
 
     # --- the claim observer
 
