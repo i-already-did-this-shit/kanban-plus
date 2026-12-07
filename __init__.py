@@ -273,6 +273,50 @@ def can_call(crew: dict[str, Any], caller: str, callee: str) -> bool:
     return callee in (edges.get(caller) or [])
 
 
+def profiles_root() -> Path:
+    """Where the profiles live. Read-only."""
+    return Path(os.environ.get("HERMES_PROFILES_ROOT") or "/opt/data/profiles")
+
+
+def plugin_enabled(profile: str) -> bool:
+    """Does this profile have kanban-plus in `plugins.enabled` (and not disabled)?"""
+    cfg = profiles_root() / profile / "config.yaml"
+    try:
+        text = cfg.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    enabled = disabled = False
+    section = ""
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        if not line or line.lstrip().startswith("#"):
+            continue
+        if not line.startswith(" ") and line.endswith(":"):
+            section = line[:-1]
+            continue
+        if section != "plugins":
+            continue
+        stripped = line.strip()
+        if stripped == "enabled:":
+            enabled = True
+            disabled = False
+            continue
+        if stripped == "disabled:":
+            disabled = True
+            enabled = False
+            continue
+        if stripped.startswith("- "):
+            name = stripped[2:].strip().strip("'\"")
+            if name == "kanban-plus":
+                return enabled and not disabled
+    return False
+
+
+def coverage(crew: dict[str, Any]) -> list[str]:
+    """Crewmates without the plugin: each one is a hole in one of the three enforcement points."""
+    return [p for p in (crew.get("profiles") or []) if not plugin_enabled(p)]
+
+
 def return_target(crew: dict[str, Any]) -> tuple[str, str]:
     """(mode, to) for handing the answer back inside this crew. mode: card | off."""
     spec = crew.get("return")
@@ -503,9 +547,11 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
             return "nenhuma crew. Use: /crew new <nome>"
         lines = []
         for name, crew in sorted(crews.items()):
+            missing = coverage(crew)
+            warn = f"  ⚠ sem kanban-plus: {', '.join(missing)}" if missing else "  ✓ cobertura completa"
             lines.append(
                 f"{name}: profiles=[{', '.join(crew.get('profiles') or []) or '-'}] "
-                f"boards=[{', '.join(crew.get('boards') or []) or '-'}]"
+                f"boards=[{', '.join(crew.get('boards') or []) or '-'}]\n{warn}"
             )
         return "\n".join(lines)
     verb, rest = parts[0], parts[1:]
@@ -549,7 +595,10 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
             return (f"atenção: {', '.join(clashes)} já pertencem a outra crew — "
                     f"gravado mesmo assim em '{name}', mas o primeiro match vence na checagem")
         save(crews)
-        return f"crew '{name}': {verb} = {items}"
+        missing = coverage(crews[name])
+        aviso = (f"\n⚠ sem kanban-plus (as regras não valem lá): {', '.join(missing)}"
+                 if missing and verb == "profiles" else "")
+        return f"crew '{name}': {verb} = {items}{aviso}"
     if verb in {"rm", "remove", "delete"}:
         if not rest or rest[0] not in crews:
             return _usage()
