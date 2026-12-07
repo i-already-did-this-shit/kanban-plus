@@ -33,11 +33,21 @@ hermes plugins enable hermes-crew      # vale na próxima sessão
 
 ```
 /crew list
+/crew board <slug>              quem trabalha neste board
+/crew find <texto>              procura por nome/slug, responde em slug
 /crew new payments
 /crew profiles payments jimmy,reviewer
 /crew boards payments default,matt
+/crew can payments jimmy reviewer      # jimmy pode chamar reviewer (só nesta crew)
+/crew can payments jimmy -             # limpa a aresta
+/crew return payments card reviewer    # ao concluir, cria card de retorno para reviewer
+/crew return payments off
 /crew rm payments
 ```
+
+Regras de crew, nunca de profile: o mesmo profile pode ser lead numa crew e folha em outra.
+`can_call` ausente = livre como hoje; presente = allowlist estrita (quem não está nomeado não
+chama ninguém). O retorno é sujeito à mesma allowlist, o que impede o laço A→B→A.
 
 Crews ficam em `$HERMES_CREW_FILE` (padrão `~/crews.json`, 0600):
 

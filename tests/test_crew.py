@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -228,6 +229,130 @@ class BoardsTest(unittest.TestCase):
         out = crew.find_boards("reports", {})
         self.assertIn("gamma", out)
         self.assertNotIn("use o SLUG", out)
+
+
+class CrewRulesTest(unittest.TestCase):
+    """`can_call` and `return`: rules of a crew, never of a profile."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.environ["HERMES_CREW_FILE"] = str(self.tmp.name + "/crews.json")
+        os.environ["HERMES_BOARDS_ROOT"] = str(self.tmp.name + "/boards")
+        d = Path(self.tmp.name) / "boards" / "b1"
+        d.mkdir(parents=True)
+        (d / "board.json").write_text(json.dumps(
+            {"slug": "b1", "name": "B1", "default_workdir": "/work/b1"}), encoding="utf-8")
+        crew.save({"pay": {"profiles": ["lead", "exec", "rev"], "boards": ["b1"],
+                           "can_call": {"lead": ["exec", "rev"], "exec": ["rev"]},
+                           "return": {"mode": "card", "to": "lead"}}})
+
+    def tearDown(self):
+        for key in ("HERMES_CREW_FILE", "HERMES_BOARDS_ROOT"):
+            os.environ.pop(key, None)
+        self.tmp.cleanup()
+
+    def _as(self, profile):
+        return mock.patch.object(crew, "caller_profile", lambda **_: profile)
+
+    def test_allowed_edge_passes(self):
+        with self._as("lead"):
+            crew.guard_tool_call("kanban_create", {"board": "b1", "assignee": "exec"})
+
+    def test_missing_edge_is_refused(self):
+        with self._as("exec"):
+            with self.assertRaises(PermissionError) as ctx:
+                crew.guard_tool_call("kanban_create", {"board": "b1", "assignee": "lead"})
+        self.assertIn("cannot assign work to", str(ctx.exception))
+
+    def test_caller_not_named_can_call_nobody(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["b1"],
+                           "can_call": {"lead": ["exec"]}}})
+        with self._as("exec"):
+            with self.assertRaises(PermissionError):
+                crew.guard_tool_call("kanban_create", {"board": "b1", "assignee": "lead"})
+
+    def test_no_can_call_means_free(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["b1"]}})
+        with self._as("exec"):
+            crew.guard_tool_call("kanban_create", {"board": "b1", "assignee": "lead"})
+
+    def test_same_profile_differs_per_crew(self):
+        """The same profile is a lead in one crew and a leaf in the other: the crew decides."""
+        d2 = Path(self.tmp.name) / "boards" / "b2"
+        d2.mkdir(parents=True)
+        (d2 / "board.json").write_text(json.dumps(
+            {"slug": "b2", "name": "B2", "default_workdir": "/work/b2"}), encoding="utf-8")
+        crew.save({
+            "pay": {"profiles": ["lead", "exec"], "boards": ["b1"],
+                    "can_call": {"lead": ["exec"]}},                      # exec is a leaf
+            "ops": {"profiles": ["exec", "lead"], "boards": ["b2"],
+                    "can_call": {"exec": ["lead"]}},                      # exec is the lead
+        })
+        with self._as("exec"):
+            crew.guard_tool_call("kanban_create", {"board": "b2", "assignee": "lead"})  # ok in ops
+            with self.assertRaises(PermissionError):
+                crew.guard_tool_call("kanban_create", {"board": "b1", "assignee": "lead"})  # no in pay
+
+    def test_return_card_is_filed_for_the_receiver(self):
+        crew.save({"pay": {"profiles": ["lead", "exec", "rev"], "boards": ["b1"],
+                           "can_call": {"exec": ["rev"]},
+                           "return": {"mode": "card", "to": "rev"}}})
+        calls = []
+
+        class _Done:
+            returncode = 0
+            stderr = ""
+
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), _Done())[1]
+        try:
+            crew.hand_answer_back(task_id="t_9", profile_name="exec", board="b1",
+                                  summary="feito, 3 arquivos")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(len(calls), 1)
+        self.assertIn("create", calls[0])
+        self.assertIn("rev", calls[0])
+        self.assertIn("feito, 3 arquivos", calls[0])
+
+    def test_return_skipped_without_an_edge(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["b1"],
+                           "can_call": {"lead": ["exec"]},
+                           "return": {"mode": "card", "to": "lead"}}})
+        calls = []
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: calls.append(cmd)
+        try:
+            crew.hand_answer_back(task_id="t_9", profile_name="exec", board="b1", summary="x")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(calls, [])
+
+    def test_return_off_does_nothing(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["b1"],
+                           "return": {"mode": "off"}}})
+        calls = []
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: calls.append(cmd)
+        try:
+            crew.hand_answer_back(task_id="t_9", profile_name="exec", board="b1", summary="x")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(calls, [])
+
+    def test_command_sets_can_call(self):
+        out = crew.handle_command("can pay lead exec,rev")
+        self.assertIn("lead -> exec, rev", out)
+        self.assertEqual(crew.load()["pay"]["can_call"]["lead"], ["exec", "rev"])
+
+    def test_command_refuses_a_non_crewmate_edge(self):
+        out = crew.handle_command("can pay lead outsider")
+        self.assertIn("não são crewmates", out)
+
+    def test_command_sets_return(self):
+        out = crew.handle_command("return pay card rev")
+        self.assertIn("card de retorno para 'rev'", out)
+        self.assertEqual(crew.load()["pay"]["return"], {"mode": "card", "to": "rev"})
 
 
 if __name__ == "__main__":
