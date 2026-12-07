@@ -925,6 +925,15 @@ class RulesTest(unittest.TestCase):
         ])
         self.assertEqual(crew.check_rules_file("pay", crew.load()["pay"]), [])
 
+    def test_check_flags_a_posix_character_class(self):
+        """[[:space:]] is POSIX; in Python re it silently matches the wrong thing."""
+        self._crew([{"id": "kind-required", "scope": {"crew": "pay"},
+                     "assert": [{"body": "regex", "pattern": "[[:space:]]kind=x",
+                                 "where": "first-line-block"}],
+                     "because": "x", "fix": "y"}])
+        problems = crew.check_rules_file("pay", crew.load()["pay"])
+        self.assertTrue(any("POSIX character class" in p for p in problems), problems)
+
     def test_check_flags_duplicates_unknown_asserts_and_non_members(self):
         self._crew([self._rule(), self._rule(),
                     {"id": "weird", "scope": {"crew": "pay", "assignee": "ghost"},

@@ -854,9 +854,17 @@ def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
         for spec in (rule.get("assert") or []):
             if not isinstance(spec, dict) or not ({"arg", "body", "count"} & set(spec)):
                 problems.append(f"rule '{rid}': unsupported assert {spec!r}")
-            elif "body" in spec and "kind=" in str(spec.get("text") or "") + str(
-                    spec.get("pattern") or ""):
-                declares_kind = True
+            else:
+                pattern = str(spec.get("pattern") or spec.get("matches") or "")
+                if "kind=" in pattern or "kind=" in str(spec.get("text") or ""):
+                    declares_kind = True
+                if "[[" in pattern:
+                    # The engine is Python `re`. A POSIX class like [[:space:]] is not a space
+                    # here — it is a character set that silently matches the wrong thing, so the
+                    # rule stops applying and the card is refused for a reason nobody can read.
+                    problems.append(
+                        f"rule '{rid}': pattern uses a POSIX character class ({pattern!r}); "
+                        f"this engine runs Python re — write \\s, \\d, \\w instead")
         external = rule.get("external")
         if external is not None:
             if not isinstance(external, dict) or not str(external.get("cmd") or "").strip():
