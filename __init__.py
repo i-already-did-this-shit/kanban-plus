@@ -279,37 +279,35 @@ def profiles_root() -> Path:
 
 
 def plugin_enabled(profile: str) -> bool:
-    """Does this profile have kanban-plus in `plugins.enabled` (and not disabled)?"""
+    """Does this profile have kanban-plus in `plugins.enabled` and not in `plugins.disabled`?"""
     cfg = profiles_root() / profile / "config.yaml"
     try:
         text = cfg.read_text(encoding="utf-8")
     except OSError:
         return False
-    enabled = disabled = False
+    enabled: set[str] = set()
+    disabled: set[str] = set()
     section = ""
+    current: Optional[set[str]] = None
     for raw in text.splitlines():
         line = raw.rstrip()
         if not line or line.lstrip().startswith("#"):
             continue
         if not line.startswith(" ") and line.endswith(":"):
-            section = line[:-1]
+            section, current = line[:-1], None
             continue
         if section != "plugins":
             continue
         stripped = line.strip()
         if stripped == "enabled:":
-            enabled = True
-            disabled = False
+            current = enabled
             continue
         if stripped == "disabled:":
-            disabled = True
-            enabled = False
+            current = disabled
             continue
-        if stripped.startswith("- "):
-            name = stripped[2:].strip().strip("'\"")
-            if name == "kanban-plus":
-                return enabled and not disabled
-    return False
+        if stripped.startswith("- ") and current is not None:
+            current.add(stripped[2:].strip().strip("'\""))
+    return "kanban-plus" in enabled and "kanban-plus" not in disabled
 
 
 def coverage(crew: dict[str, Any]) -> list[str]:
