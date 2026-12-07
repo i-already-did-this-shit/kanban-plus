@@ -1,4 +1,4 @@
-# hermes-crew
+# kanban-plus
 
 Tripulações ("crews") para o kanban nativo do Hermes: um nome, os profiles que fazem parte
 dele, e a lista de boards que pertencem a ele.
@@ -25,7 +25,7 @@ de distância de discordar em silêncio.
 ## Instalação
 
 ```bash
-ln -s /mnt/work/projects/hermes-crew /opt/data/profiles/jimmy/plugins/hermes-crew
+ln -s /mnt/work/projects/hermes-crew /opt/data/profiles/jimmy/plugins/kanban-plus
 hermes plugins enable hermes-crew      # vale na próxima sessão
 ```
 
