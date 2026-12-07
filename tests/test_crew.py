@@ -710,8 +710,8 @@ class RulesTest(unittest.TestCase):
             self._create(max_runtime_seconds=0, body="kind=phase")
 
     def test_creator_scope_only_bites_its_creator(self):
-        self._crew([self._rule(scope={"crew": "pay", "creator": "ghost"})])
-        self._create(max_runtime_seconds=0)  # caller unresolved in tests -> not 'ghost'
+        self._crew([self._rule(scope={"crew": "pay", "creator": "lead"})])
+        self._create(max_runtime_seconds=0)  # caller unresolved in tests -> never 'lead'
 
     def test_a_rule_scoped_to_another_crew_is_untouched(self):
         self._crew([self._rule(scope={"crew": "other"})])
@@ -924,6 +924,19 @@ class RulesTest(unittest.TestCase):
             self._rule(when={"kind": "phase"}),
         ])
         self.assertEqual(crew.check_rules_file("pay", crew.load()["pay"]), [])
+
+    def test_an_invalid_rules_file_refuses_every_card(self):
+        """The next create says the file is broken — nobody has to remember to run `check`."""
+        self._crew([{"id": "k", "scope": {"crew": "pay"},
+                     "assert": [{"body": "regex", "pattern": "[[:space:]]x",
+                                 "where": "first-line-block"}],
+                     "because": "x", "fix": "y"}])
+        with self.assertRaises(PermissionError) as ctx:
+            self._create(max_runtime_seconds=7200, body="nada a ver com a regra")
+        msg = str(ctx.exception)
+        self.assertIn("(rules file)", msg)
+        self.assertIn("POSIX character class", msg)
+        self.assertIn("/crew rules pay check", msg)
 
     def test_check_flags_a_posix_character_class(self):
         """[[:space:]] is POSIX; in Python re it silently matches the wrong thing."""
