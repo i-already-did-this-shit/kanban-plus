@@ -98,28 +98,54 @@ def _refusal(tool: str, assignee: str, crew_name: str, board: str, crew: dict) -
     )
 
 
+def board_required(refusal: str) -> PermissionError:
+    return PermissionError(refusal)
+
+
+def _board_required_message(crews: dict[str, dict[str, Any]]) -> str:
+    if not crews:
+        return (
+            "board is required: pass `board` explicitly (e.g. board='default'). There is no "
+            "silent 'current board' any more — that is how a card ends up on the wrong queue.\n"
+            "No crews are defined yet, so any existing board is accepted."
+        )
+    lines = [f"  {name}: {', '.join(crew.get('boards') or []) or '(no boards)'}"
+             for name, crew in sorted(crews.items())]
+    return ("board is required: pass `board` explicitly. A crew is derived from the board, "
+            "never passed alongside it — two fields that can disagree is a bug, not a control.\n"
+            "Boards by crew:\n" + "\n".join(lines))
+
+
 def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **_: Any) -> None:
-    """Refuse an assignment to a profile outside the crew that owns the board.
+    """Refuse an assignment that does not name a board, or names one whose crew the
+    assignee is not in.
 
     Raises ``PermissionError``: Hermes' ``pre_tool_call`` hooks are fail-closed, so raising IS
     the block. Never returns a value — the contract is "raise or let it through".
     """
     if tool_name not in ASSIGN_TOOLS or not isinstance(args, dict):
         return
+    crews = load()
+
+    board = args.get("board")
+    if not isinstance(board, str) or not board.strip():
+        # A real card context (a worker acting on its own card) may inherit the board; a
+        # global default may not. Nothing else counts as naming the board.
+        board = os.environ.get("HERMES_KANBAN_BOARD")
+    if not isinstance(board, str) or not board.strip():
+        raise board_required(_board_required_message(crews))
+    board = board.strip()
+
     assignee = args.get("assignee")
     if not isinstance(assignee, str) or not assignee.strip():
         return
-    board = args.get("board")
-    if not isinstance(board, str) or not board.strip():
-        board = os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
-    crews = load()
-    match = crew_for_board(board.strip(), crews)
+    match = crew_for_board(board, crews)
     if match is None:
         return  # a board nobody claimed is free, exactly as today
     crew_name, crew = match
     if assignee.strip() in (crew.get("profiles") or []):
         return
-    raise PermissionError(_refusal(tool_name, assignee.strip(), crew_name, board.strip(), crew))
+    raise PermissionError(_refusal(tool_name, assignee.strip(), crew_name, board, crew))
 
 
 def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "", **_: Any) -> None:

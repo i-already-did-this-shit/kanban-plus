@@ -71,6 +71,29 @@ class CrewTest(unittest.TestCase):
         self._crew()
         crew.guard_tool_call("kanban_list", {"assignee": "outsider"})
 
+    def test_missing_board_is_refused(self):
+        """No board and no card context: the call dies instead of landing on a default."""
+        self._crew()
+        with self.assertRaises(PermissionError) as ctx:
+            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
+        self.assertIn("board is required", str(ctx.exception))
+
+    def test_missing_board_lists_boards_by_crew(self):
+        self._crew(boards=("default",))
+        with self.assertRaises(PermissionError) as ctx:
+            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
+        self.assertIn("payments: default", str(ctx.exception))
+
+    def test_env_board_is_a_real_context_not_a_default(self):
+        self._crew()
+        os.environ["HERMES_KANBAN_BOARD"] = "default"
+        try:
+            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})  # allowed
+            with self.assertRaises(PermissionError):
+                crew.guard_tool_call("kanban_create", {"assignee": "outsider"})
+        finally:
+            os.environ.pop("HERMES_KANBAN_BOARD", None)
+
     def test_board_falls_back_to_env(self):
         self._crew()
         os.environ["HERMES_KANBAN_BOARD"] = "default"
