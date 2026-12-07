@@ -424,7 +424,7 @@ def doctor() -> str:
             lines.append(f"  {name:20s} {len(crew.get('profiles') or [])} members, "
                          f"{len(missing)} without the plugin"
                          + (f": {', '.join(missing)}" if missing else ""))
-            if crew.get("rules_file"):
+            if rules_path(name, crew):
                 problems = check_rules_file(name, crew)
                 lines.append(f"  {'':20s} rules: " + (str(len(problems)) + " problem(s)"
                                                       if problems else "ok"))
@@ -499,18 +499,14 @@ def default_rules_path(name: str) -> Path:
 
 
 def rules_path(name: str, crew: dict[str, Any]) -> Optional[Path]:
-    """The crew's rules file, or None. Explicit path must be absolute; the default needs not.
+    """The crew's rules file — one location, always the crew's own home.
 
-    A relative path resolves against the caller's cwd — a worker in a worktree would read a
-    different file, or none, and the rule would disappear without a word. A rules file that
-    silently stops applying is worse than no rule at all.
+    Not configurable on purpose: a path in the store would be a second way to say where the
+    rules are, and the first symptom of a wrong one is silence (the file is not found and no
+    rule applies). The crew home is derived, so it cannot point anywhere else.
     """
-    raw = str(crew.get("rules_file") or "").strip()
-    if raw:
-        path = Path(raw).expanduser()
-        return path if path.is_absolute() else None
-    default = default_rules_path(name)
-    return default if default.exists() else None
+    path = default_rules_path(name)
+    return path if path.exists() else None
 
 
 def load_rules(name: str, crew: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
@@ -709,19 +705,52 @@ def external_workdir(spec: dict[str, Any], board: str, name: str) -> Optional[Pa
     return Path(directory) if directory and Path(directory).is_dir() else None
 
 
+def resolve_external_cmd(cmd: str, name: str) -> tuple[list[str], list[str]]:
+    """The argv to run, and the problems that stop it. The executable must live in the crew home.
+
+    A crew's check runs on every card and the machinery grants it nothing over the host: letting
+    `cmd` point anywhere would turn "a rule the crew wrote" into "any binary this file names".
+    Relative paths resolve against the crew home, never against the caller's cwd.
+    """
+    parts = shlex.split(cmd)
+    if not parts:
+        return [], ["external rule has no cmd"]
+    home = crew_home(name)
+    try:
+        home = home.resolve()
+    except OSError:
+        return [], [f"crew home {crew_home(name)} cannot be resolved"]
+    target = Path(parts[0]).expanduser()
+    target = target if target.is_absolute() else home / target
+    try:
+        resolved = target.resolve()
+    except OSError:
+        return [], [f"external cmd {parts[0]!r} cannot be resolved"]
+    try:
+        resolved.relative_to(home)
+    except ValueError:
+        return [], [f"external cmd must stay inside the crew's home ({home}): {resolved} is outside"]
+    if not resolved.is_file():
+        return [], [f"external cmd not found inside the crew home: {resolved}"]
+    return [str(resolved), *parts[1:]], []
+
+
 def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
                  name: str = "") -> list[str]:
     """Run the crew's own check. Non-zero, timeout or launch error all refuse."""
     cmd = str(spec.get("cmd") or "").strip()
     if not cmd:
         return ["external rule has no cmd"]
+    argv, problems = resolve_external_cmd(cmd, name)
+    if problems:
+        return problems
     try:
         timeout = float(spec.get("timeout_seconds") or 5)
     except (TypeError, ValueError):
         timeout = 5.0
     workdir = external_workdir(spec, board, name)
     try:
-        result = subprocess.run(shlex.split(cmd), input=json.dumps(card, ensure_ascii=False),
+        result = subprocess.run(argv, input=json.dumps(card, ensure_ascii=False),
                                 capture_output=True, text=True, timeout=timeout,
                                 cwd=str(workdir) if workdir else None,
                                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -800,8 +829,7 @@ def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
     """Validate the rules file itself, before it starts refusing real cards."""
     path = rules_path(crew_name, crew)
     if path is None:
-        return [] if not crew.get("rules_file") else [
-            f"rules_file {crew.get('rules_file')!r} is not an absolute path"]
+        return []  # no file means no rules, not a broken install
     rules, errors = load_rules(crew_name, crew)
     problems = list(errors)
     seen: set[str] = set()
@@ -844,10 +872,9 @@ def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
                 if workdir is None:
                     problems.append(f"rule '{rid}': cwd "
                                     f"{external.get('cwd') or 'crew_home'!r} does not exist")
-                elif not str(external.get("cmd")).startswith("/") \
-                        and not (workdir / str(external.get("cmd")).split()[0]).exists():
-                    problems.append(f"rule '{rid}': '{str(external.get('cmd')).split()[0]}' "
-                                    f"does not exist in {workdir}")
+                else:
+                    problems += [f"rule '{rid}': {p}"
+                                 for p in resolve_external_cmd(str(external.get("cmd")), crew_name)[1]]
     if uses_kind_scope and not declares_kind:
         # The hole the orchestrator named: `when: {kind: x}` only protects the cards that declare
         # their kind, and forgetting the declaration is exactly the failure it is there to catch.
@@ -862,9 +889,6 @@ def describe_rules(crew_name: str, crew: dict[str, Any]) -> str:
     """`/crew rules <crew>` — what is loaded, in evaluation order."""
     path = rules_path(crew_name, crew)
     if path is None:
-        if crew.get("rules_file"):
-            return (f"crew '{crew_name}': rules_file '{crew['rules_file']}' is not absolute "
-                    f"(refused: a relative path resolves against the caller's cwd)")
         return (f"crew '{crew_name}': no rules yet. Put them at {default_rules_path(crew_name)} "
                 f"— the crew's own home, next to its lint.")
     rules, errors = load_rules(crew_name, crew)
@@ -1002,6 +1026,8 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
 
     card = card_view(args)
     card["created_by"] = caller
+    logger.warning("kanban-plus probe: args=%r kind=%r max_runtime=%r crew=%r",
+                   sorted(args), card.get("kind"), card.get("max_runtime_seconds"), crew_name)
     failures = evaluate_rules(crew_name, crew, card, board)
     if failures:
         raise PermissionError(
@@ -1115,7 +1141,7 @@ USAGE = (
     "  /crew can <name> <caller> <callee,callee> | - to clear\n"
     "  /crew workers <name> <p1,p2,...> | - to let every member execute\n"
     "  /crew return <name> card <profile> | off\n"
-    "  /crew rules <name> [set <abs> | check | test <card.json>]  the crew's own contract\n"
+    "  /crew rules <name> [check | test <card.json>]  the crew's own contract\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew rm <name>"
 )
@@ -1196,31 +1222,14 @@ def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -
 
 
 def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
-    """`/crew rules <crew> [set <abs path> | check | test <card.json>]` — the crew's own contract."""
+    """`/crew rules <crew> [check | test <card.json>]` — the crew's own contract."""
     if len(parts) < 2:
-        return "usage: /crew rules <crew> [set <abs path> | check | test <card.json>]"
+        return "usage: /crew rules <crew> [check | test <card.json>]"
     name = parts[1]
     if name not in crews:
         return f"crew '{name}' does not exist"
     crew = crews[name]
     sub = parts[2] if len(parts) > 2 else ""
-    if sub == "set":
-        if len(parts) < 4:
-            return "usage: /crew rules <crew> set <absolute path>"
-        path = Path(parts[3]).expanduser()
-        if not path.is_absolute():
-            return ("REFUSED — the path must be absolute: a relative one resolves against the "
-                    "caller's cwd, so a worker in a worktree would read another file or none.")
-        crew["rules_file"] = str(path)
-        problems = check_rules_file(name, crew)
-        if problems:
-            # Pointing at an invalid file would refuse every card on the crew's boards. Refuse
-            # the pointer instead, and leave the crew exactly as it was.
-            crew.pop("rules_file", None)
-            return (f"REFUSED — not pointing '{name}' at {path}, {len(problems)} problem(s):\n"
-                    + "\n".join(f"  - {p}" for p in problems))
-        save(crews)
-        return f"crew '{name}': rules_file = {path}"
     if sub in {"check", "validate"}:
         problems = check_rules_file(name, crew)
         if not problems:

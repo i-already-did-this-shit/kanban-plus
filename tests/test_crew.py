@@ -625,7 +625,7 @@ class RulesTest(unittest.TestCase):
         os.environ["HERMES_CREW_FILE"] = str(self.root / "crews.json")
         os.environ["HERMES_REAL_HOME"] = str(self.root)
         os.environ["HERMES_BOARDS_ROOT"] = str(self.root / "kanban" / "boards")
-        self.rules = self.root / "card-rules.json"
+        self.rules = crew.crew_home("pay") / "rules.json"
 
     def tearDown(self):
         for key in ("HERMES_CREW_FILE", "HERMES_REAL_HOME", "HERMES_BOARDS_ROOT"):
@@ -633,14 +633,12 @@ class RulesTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def _crew(self, rules=None, workers=None):
-        crew_data = {"profiles": ["lead", "exec"], "boards": ["default"],
-                     "rules_file": str(self.rules)}
+        crew_data = {"profiles": ["lead", "exec"], "boards": ["default"]}
         if workers:
             crew_data["workers"] = workers
-        if rules is None:
-            crew_data.pop("rules_file")
         crew.save({"pay": crew_data})
         if rules is not None:
+            self.rules.parent.mkdir(parents=True, exist_ok=True)
             self.rules.write_text(json.dumps({"rules": rules}), encoding="utf-8")
 
     def _rule(self, **over):
@@ -804,6 +802,11 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(crew.card_contract({"skills": "x,y"})["skills"], ["x", "y"])
 
     def test_external_receives_the_contract(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "lint.sh").write_text("#!/bin/sh\nexit 0\n")
+        (home / "lint.sh").chmod(0o755)
         seen = {}
 
         def fake_run(argv, **kw):
@@ -818,9 +821,9 @@ class RulesTest(unittest.TestCase):
         real = crew.subprocess.run
         crew.subprocess.run = fake_run
         try:
-            crew.run_external({"cmd": "true", "timeout_seconds": 2},
+            crew.run_external({"cmd": "./lint.sh", "timeout_seconds": 2},
                               crew.card_contract({"body": "kind=phase", "assignee": "exec"}),
-                              "default")
+                              "default", "pay")
         finally:
             crew.subprocess.run = real
         self.assertEqual(seen["card"]["kind"], "phase")
@@ -871,6 +874,29 @@ class RulesTest(unittest.TestCase):
             lint_body="#!/bin/sh\nexit 0\n")
         self._create(max_runtime_seconds=7200)
 
+    def test_external_cmd_may_not_leave_the_crew_home(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": [
+            {"id": "lint", "scope": {"crew": "pay"},
+             "external": {"cmd": "/bin/sh", "timeout_seconds": 3},
+             "because": "x", "fix": "y"}]}), encoding="utf-8")
+        problems = crew.check_rules_file("pay", crew.load()["pay"])
+        self.assertTrue(any("must stay inside the crew's home" in p for p in problems), problems)
+        argv, errors = crew.resolve_external_cmd("/bin/sh", "pay")
+        self.assertEqual(argv, [])
+        self.assertIn("must stay inside", errors[0])
+
+    def test_external_cmd_relative_resolves_against_the_crew_home(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "lint.sh").write_text("#!/bin/sh\nexit 0\n")
+        argv, errors = crew.resolve_external_cmd("./lint.sh", "pay")
+        self.assertEqual(errors, [])
+        self.assertEqual(argv, [str((home / "lint.sh").resolve())])
+
     def test_check_flags_an_external_script_that_is_not_there(self):
         crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
         home = crew.crew_home("pay")
@@ -880,7 +906,7 @@ class RulesTest(unittest.TestCase):
              "external": {"cmd": "./missing.sh", "timeout_seconds": 3},
              "because": "x", "fix": "y"}]}), encoding="utf-8")
         problems = crew.check_rules_file("pay", crew.load()["pay"])
-        self.assertTrue(any("does not exist" in p for p in problems), problems)
+        self.assertTrue(any("not found inside the crew home" in p for p in problems), problems)
 
     # --- validating the file itself
 
@@ -915,13 +941,6 @@ class RulesTest(unittest.TestCase):
         self.assertTrue(any("timeout_seconds" in p for p in problems), problems)
 
     # --- the commands
-
-    def test_set_refuses_an_invalid_file_and_leaves_the_crew_alone(self):
-        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
-        self.rules.write_text(json.dumps({"rules": [{"id": "x", "assert": [{"wat": 1}]}]}))
-        out = crew.handle_command(f"rules pay set {self.rules}")
-        self.assertIn("REFUSED", out)
-        self.assertNotIn("rules_file", crew.load()["pay"])
 
     def test_test_runs_a_dry_run(self):
         self._crew([self._rule()])

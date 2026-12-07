@@ -8,3 +8,5 @@ provides_hooks:
   - kanban_task_claimed
 provided_commands:
   - crew
+capabilities:
+  - tools.override
