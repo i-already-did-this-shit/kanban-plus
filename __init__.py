@@ -285,6 +285,18 @@ def return_target(crew: dict[str, Any]) -> tuple[str, str]:
     return str(spec.get("mode") or "off").strip().lower(), str(spec.get("to") or "").strip()
 
 
+def profile_config(profile: str) -> Path:
+    """The ``config.yaml`` of one profile.
+
+    ``default`` is the odd one: its home IS the data home, so its config is
+    ``<data home>/config.yaml`` and not ``<data home>/profiles/default/config.yaml`` — a reader
+    that assumes the second form reports the dispatcher's profile as unconfigured.
+    """
+    if profile == "default":
+        return data_home() / "config.yaml"
+    return profiles_root() / profile / "config.yaml"
+
+
 def plugin_enabled(profile: str) -> bool:
     """Is kanban-plus in this profile's ``plugins.enabled`` and not in ``plugins.disabled``?
 
@@ -292,7 +304,7 @@ def plugin_enabled(profile: str) -> bool:
     fact needed is which names sit under those two keys of the top-level ``plugins`` block.
     """
     try:
-        text = (profiles_root() / profile / "config.yaml").read_text(encoding="utf-8")
+        text = profile_config(profile).read_text(encoding="utf-8")
     except OSError:
         return False
     enabled: set[str] = set()
@@ -428,7 +440,7 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
 
 
 def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "",
-                          **_: Any) -> None:
+                          assignee: str = "", **_: Any) -> None:
     """Block a card that reached the dispatcher with a profile outside its crew.
 
     Covers the CLI and the dashboard, where no tool hook fires. Runs in the dispatcher right
@@ -441,10 +453,14 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     if match is None:
         return
     crew_name, crew = match
-    if profile_name and profile_name in (crew.get("profiles") or []):
+    # The rule is about the profile that will EXECUTE the card, so the assignee decides. The
+    # payload's `profile_name` is the dispatching profile, which is a different thing and is what
+    # made the first live run block for the wrong reason (it named `default`, not the assignee).
+    who = assignee or profile_name
+    if who and who in (crew.get("profiles") or []):
         return
     reason = _refusal(crew_name, board, crew,
-                      f"profile '{profile_name or '(unknown)'}' is not a member of it.",
+                      f"profile '{who or '(unknown)'}' is not a member of it.",
                       f"assign a member of '{crew_name}' and reclaim the card.")
     _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
                  "--kind", "needs_input", str(reason)],
@@ -474,10 +490,13 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
         logger.warning("kanban-plus: crew '%s' returns to '%s', who is not a member; skipped",
                        crew_name, to)
         return
-    author = profile_name or assignee
-    if author and not can_call(crew, author, to):
-        logger.warning("kanban-plus: crew '%s' has no edge '%s -> %s'; return skipped",
-                       crew_name, author, to)
+    author = assignee or profile_name
+    # No self-return. That is the loop brake: the recipient's own completed card would otherwise
+    # file a card for itself for ever. An edge is NOT required here — "everyone returns to the
+    # lead" is the reverse of "only the lead may call", so demanding the call edge would make the
+    # declared return impossible.
+    if author and author == to:
+        logger.debug("kanban-plus: crew '%s' would return %s to itself; skipped", crew_name, to)
         return
     _run_kanban([_hermes_bin(), "kanban", "--board", board, "create",
                  f"return of {task_id}: {author or 'worker'}", "--assignee", to,
