@@ -110,9 +110,13 @@ class CrewTest(unittest.TestCase):
         self._crew()
         calls = []
 
+        class _Done:
+            returncode = 0
+            stderr = ""
+
         def fake_run(cmd, **kw):
             calls.append(cmd)
-            return None
+            return _Done()
 
         real = crew.subprocess.run
         crew.subprocess.run = fake_run
@@ -121,7 +125,8 @@ class CrewTest(unittest.TestCase):
         finally:
             crew.subprocess.run = real
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][:5], ["hermes", "kanban", "--board", "default", "block"])
+        self.assertTrue(calls[0][0].endswith("hermes"), calls[0][0])
+        self.assertEqual(calls[0][1:5], ["kanban", "--board", "default", "block"])
         self.assertIn("t_1", calls[0])
 
     def test_claim_inside_the_crew_does_nothing(self):
