@@ -313,15 +313,34 @@ class CrewRulesTest(unittest.TestCase):
         self.assertIn("rev", calls[0])
         self.assertIn("feito, 3 arquivos", calls[0])
 
-    def test_return_skipped_without_an_edge(self):
+    def test_return_happens_even_without_a_call_edge(self):
+        """'Everyone returns to the lead' is the reverse of 'only the lead may call'."""
         crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["b1"],
                            "can_call": {"lead": ["exec"]},
+                           "return": {"mode": "card", "to": "lead"}}})
+        calls = []
+
+        class _Done:
+            returncode = 0
+            stderr = ""
+
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), _Done())[1]
+        try:
+            crew.hand_answer_back(task_id="t_9", assignee="exec", board="b1", summary="x")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(len(calls), 1)
+
+    def test_return_skips_a_self_return(self):
+        """The lead's own card must not file a card for the lead, or the loop never ends."""
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["b1"],
                            "return": {"mode": "card", "to": "lead"}}})
         calls = []
         real = crew.subprocess.run
         crew.subprocess.run = lambda cmd, **kw: calls.append(cmd)
         try:
-            crew.hand_answer_back(task_id="t_9", profile_name="exec", board="b1", summary="x")
+            crew.hand_answer_back(task_id="t_9", assignee="lead", board="b1", summary="x")
         finally:
             crew.subprocess.run = real
         self.assertEqual(calls, [])
