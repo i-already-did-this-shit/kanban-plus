@@ -1,4 +1,4 @@
-name: hermes-crew
+name: kanban-plus
 version: 0.1.0
 description: "Crews for the native kanban: a named set of profiles plus the boards it owns, enforced mechanically. Assigning a card on a crew board to a profile outside the crew fails the call; a violating card is blocked before any work happens."
 author: "jimmy"

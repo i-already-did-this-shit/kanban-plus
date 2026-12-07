@@ -1,4 +1,4 @@
-"""hermes-crew — crews for the native kanban.
+"""kanban-plus — crews for the native kanban.
 
 A **crew** is a name, the profiles that belong to it, and the boards it owns. Boards already
 carry their own DB, workspaces directory and dispatcher loop, so "a crew has its own list of
