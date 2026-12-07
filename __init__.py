@@ -414,7 +414,13 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
 
     match = crew_for_board(board, crews)
     if match is None:
-        return  # a board no crew claimed stays free, exactly as before
+        # A board belongs to a crew before it may take work. Board creation itself is a CLI and
+        # dashboard verb — no tool call, no board-lifecycle hook — so this is where it can be
+        # enforced mechanically: a crewless board stays inert until someone claims it.
+        raise PermissionError(
+            f"board '{board}' belongs to no crew, so it may not take work.\n"
+            f"Fix: put it in a crew first — `/crew boards <crew> {board}`."
+        )
     crew_name, crew = match
     if assignee not in (crew.get("profiles") or []):
         raise _refusal(crew_name, board, crew,
@@ -451,6 +457,13 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     board = board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
     match = crew_for_board(board, load())
     if match is None:
+        # Same rule on the path no tool hook sees (CLI assign, dashboard click): a board with no
+        # crew is inert, so a card that reached the dispatcher is stopped here instead of running.
+        _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
+                     "--kind", "needs_input",
+                     f"board '{board}' belongs to no crew, so it may not take work. "
+                     f"Put it in a crew first: `/crew boards <crew> {board}`."],
+                    f"block of {task_id} on crewless board {board}")
         return
     crew_name, crew = match
     # The rule is about the profile that will EXECUTE the card, so the assignee decides. The
