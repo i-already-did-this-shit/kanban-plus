@@ -58,7 +58,7 @@ class CrewTest(unittest.TestCase):
         self._crew()
         with self.assertRaises(PermissionError) as ctx:
             crew.guard_tool_call("kanban_create", {"assignee": "outsider", "board": "default"})
-        self.assertIn("not in it", str(ctx.exception))
+        self.assertIn("is not a member of it", str(ctx.exception))
         self.assertIn("reviewer", str(ctx.exception))  # names who IS allowed
 
     def test_board_without_a_crew_is_free(self):
@@ -144,12 +144,12 @@ class CrewTest(unittest.TestCase):
     # --- the slash command
 
     def test_command_lifecycle(self):
-        self.assertIn("nenhuma crew", crew.handle_command("list"))
-        self.assertIn("criada", crew.handle_command("new payments"))
+        self.assertIn("no crews yet", crew.handle_command("list"))
+        self.assertIn("created", crew.handle_command("new payments"))
         self.assertIn("profiles = ['jimmy']", crew.handle_command("profiles payments jimmy"))
         self.assertIn("boards = ['default']", crew.handle_command("boards payments default"))
         self.assertIn("jimmy", crew.handle_command("list"))
-        self.assertIn("removida", crew.handle_command("rm payments"))
+        self.assertIn("removed", crew.handle_command("rm payments"))
         self.assertEqual(crew.load(), {})
 
 
@@ -184,13 +184,13 @@ class BoardsTest(unittest.TestCase):
     def test_describe_board_answers_crew_and_crewmates(self):
         crew.save({"pay": {"profiles": ["jimmy", "reviewer"], "boards": ["gamma"]}})
         out = crew.describe_board("gamma", crew.load())
-        self.assertIn("crew: pay", out)
+        self.assertIn("pay | crewmates", out)
         self.assertIn("crewmates: jimmy, reviewer", out)
         self.assertIn("/work/rep", out)
 
     def test_describe_board_flags_shared_workdir(self):
         out = crew.describe_board("alpha", {})
-        self.assertIn("mesmo workdir do board 'beta'", out)
+        self.assertIn("same workdir as board 'beta'", out)
 
     def test_assignment_refused_when_two_boards_share_a_directory(self):
         with self.assertRaises(PermissionError) as ctx:
@@ -203,7 +203,7 @@ class BoardsTest(unittest.TestCase):
     def test_crew_boards_refuses_shared_workdir(self):
         crew.handle_command("new pay")
         out = crew.handle_command("boards pay alpha,beta")
-        self.assertIn("RECUSADO", out)
+        self.assertIn("REFUSED", out)
         self.assertEqual(crew.load()["pay"]["boards"], [])
 
     def test_crew_boards_refuses_duplicate_names_inside_the_crew(self):
@@ -216,19 +216,19 @@ class BoardsTest(unittest.TestCase):
             json.dumps({"slug": "gamma", "name": "payments", "default_workdir": "/work/g2"}),
             encoding="utf-8")
         out = crew.handle_command("boards pay alpha,gamma")
-        self.assertIn("RECUSADO", out)
-        self.assertIn("mesmo nome", out)
+        self.assertIn("REFUSED", out)
+        self.assertIn("share the name", out)
 
     def test_find_returns_slugs_and_flags_ambiguity(self):
         out = crew.find_boards("payments", {})
         self.assertIn("alpha", out)
         self.assertIn("beta", out)
-        self.assertIn("use o SLUG", out)
+        self.assertIn("address it by SLUG", out)
 
     def test_find_single_hit(self):
         out = crew.find_boards("reports", {})
         self.assertIn("gamma", out)
-        self.assertNotIn("use o SLUG", out)
+        self.assertNotIn("address it by SLUG", out)
 
 
 class CrewRulesTest(unittest.TestCase):
@@ -262,7 +262,7 @@ class CrewRulesTest(unittest.TestCase):
         with self._as("exec"):
             with self.assertRaises(PermissionError) as ctx:
                 crew.guard_tool_call("kanban_create", {"board": "b1", "assignee": "lead"})
-        self.assertIn("cannot assign work to", str(ctx.exception))
+        self.assertIn("may not route work to", str(ctx.exception))
 
     def test_caller_not_named_can_call_nobody(self):
         crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["b1"],
@@ -347,7 +347,7 @@ class CrewRulesTest(unittest.TestCase):
 
     def test_command_refuses_a_non_crewmate_edge(self):
         out = crew.handle_command("can pay lead outsider")
-        self.assertIn("não são crewmates", out)
+        self.assertIn("not members of", out)
 
     def test_coverage_reports_missing_plugin(self):
         root = Path(self.tmp.name) / "profiles"
@@ -380,7 +380,7 @@ class CrewRulesTest(unittest.TestCase):
 
     def test_command_sets_return(self):
         out = crew.handle_command("return pay card rev")
-        self.assertIn("card de retorno para 'rev'", out)
+        self.assertIn("files a return card for 'rev'", out)
         self.assertEqual(crew.load()["pay"]["return"], {"mode": "card", "to": "rev"})
 
 

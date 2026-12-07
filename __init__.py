@@ -2,19 +2,26 @@
 
 A **crew** is a name, the profiles that belong to it, and the boards it owns. Boards already
 carry their own DB, workspaces directory and dispatcher loop, so "a crew has its own list of
-boards" needs no new storage: the crew only says WHICH boards are his and WHO may work them.
+boards" needs no new storage: the crew only says WHICH boards are its own and WHO may work them.
 
-Two enforcement points, both mechanical, no audit pass and no visual change:
+Three enforcement points, all mechanical, no audit pass and no visual change:
 
-1. ``pre_tool_call`` — the agent assigning a card on a crew board to a profile outside the
-   crew makes the tool call FAIL. Hermes documents ``pre_tool_call`` as fail-closed: raising
-   blocks the call, so this is a refusal, not a warning.
-2. ``kanban_task_claimed`` — fires in the dispatcher, immediately before the worker spawns,
-   and carries ``task_id`` + ``profile_name``. It covers the paths no tool hook sees (the
-   CLI and a click in the dashboard): the card is BLOCKED with the reason before any work.
+1. ``pre_tool_call`` — assigning a card on a crew board to a profile outside the crew, or to a
+   profile the caller may not call, makes the tool call FAIL. Hermes documents ``pre_tool_call``
+   as fail-closed: raising blocks the call, so this is a refusal, not a warning.
+2. ``kanban_task_claimed`` — fires in the dispatcher right before the worker spawns and carries
+   ``task_id`` + ``profile_name``. It covers the paths no tool hook sees (the CLI and a click in
+   the dashboard): the card is BLOCKED with the reason before any work happens.
+3. ``kanban_task_completed`` — fires in the worker and files the crew's return card, so the
+   answer goes to the profile the crew named, subject to the same allowlist.
 
-Crews live in their own JSON file. Nothing here writes to ``kanban.db``: the board schema is
-core-owned and a plugin that pokes it is one upgrade away from silently disagreeing.
+Crews live in their own JSON file. Nothing here writes to ``kanban.db`` or any other core file:
+the board schema is core-owned, and a plugin that pokes it is one upgrade away from silently
+disagreeing. Everything read from core state is read-only.
+
+Every path is derived in one place — ``data_home()`` (``HERMES_REAL_HOME``, else the user's
+home) plus the per-path env override documented next to each resolver. No absolute path is
+hardcoded as a default.
 """
 from __future__ import annotations
 
@@ -29,35 +36,80 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-STORE_ENV = "HERMES_CREW_FILE"
 DEFAULT_BOARD = "default"
 
-# Tools that carry an assignee and a board: the only ones the agent uses to route work.
+# The only tool that carries both an assignee and a board, so the only one an agent uses to
+# route work. Reassigning afterwards goes through the CLI or the dashboard, where the claim
+# hook is the brake.
 ASSIGN_TOOLS = ("kanban_create",)
+
+
+# ---------------------------------------------------------------- paths
+
+
+def data_home() -> Path:
+    """The install's data home: ``HERMES_REAL_HOME``, else the user's home.
+
+    Not ``HOME`` alone: a shell, a chat session and a dispatcher-spawned worker resolve it
+    differently, and a crew file the guard cannot find is a guard that silently allows
+    everything (measured: the first end-to-end run passed a bad assignee because the store
+    landed under a different home).
+    """
+    return Path(os.environ.get("HERMES_REAL_HOME") or "~").expanduser()
+
+
+def store_path() -> Path:
+    """The crew store: ``HERMES_CREW_FILE``, else ``<data home>/crews.json``."""
+    explicit = os.environ.get("HERMES_CREW_FILE")
+    return Path(explicit).expanduser() if explicit else data_home() / "crews.json"
+
+
+def boards_root() -> Path:
+    """Board directories: ``HERMES_BOARDS_ROOT``, else ``<data home>/kanban/boards``."""
+    explicit = os.environ.get("HERMES_BOARDS_ROOT")
+    return Path(explicit).expanduser() if explicit else data_home() / "kanban" / "boards"
+
+
+def profiles_root() -> Path:
+    """Profile directories: ``HERMES_PROFILES_ROOT``, else ``<data home>/profiles``."""
+    explicit = os.environ.get("HERMES_PROFILES_ROOT")
+    return Path(explicit).expanduser() if explicit else data_home() / "profiles"
+
+
+def profile_home() -> Optional[Path]:
+    """The home of the profile this process belongs to, or None when it cannot be told.
+
+    ``HERMES_PROFILE_HOME`` wins. Otherwise the plugin's own location decides: it is loaded from
+    ``<profile home>/plugins/<name>/``, so two levels up is that home — accepted only when a
+    ``config.yaml`` is actually there.
+
+    The unresolved path is tried first and the resolved one second: an install that symlinks the
+    plugin into the profile keeps the profile in the unresolved path, while a copied install has
+    no symlink at all. Resolving first would follow the symlink out of the profile entirely.
+    """
+    explicit = os.environ.get("HERMES_PROFILE_HOME")
+    if explicit:
+        return Path(explicit).expanduser()
+    for candidate in (Path(__file__).parents[2], Path(__file__).resolve().parents[2]):
+        if (candidate / "config.yaml").exists():
+            return candidate
+    return None
+
+
+def state_db() -> Optional[Path]:
+    """The caller's session DB: ``HERMES_STATE_DB``, else ``<profile home>/state.db``."""
+    explicit = os.environ.get("HERMES_STATE_DB")
+    if explicit:
+        return Path(explicit).expanduser()
+    home = profile_home()
+    return (home / "state.db") if home else None
 
 
 # ---------------------------------------------------------------- the crew store
 
 
-def store_path() -> Path:
-    """Where the crews live: ``HERMES_CREW_FILE``, else beside the kanban DB.
-
-    HOME is not trustworthy here — a shell, a chat session and a dispatcher-spawned worker
-    each resolve it differently, and a crew file the guard cannot find is a guard that
-    silently lets everything through (measured: the first end-to-end test passed a bad
-    assignee because the store landed in a different home). So the default is the kanban
-    root, which is where every other board file already is.
-    """
-    explicit = os.environ.get(STORE_ENV)
-    if explicit:
-        return Path(explicit).expanduser()
-    db = os.environ.get("HERMES_KANBAN_DB")
-    root = Path(db).expanduser().parent if db else Path("/opt/data")
-    return root / "crews.json"
-
-
 def load() -> dict[str, dict[str, Any]]:
-    """The crews, or ``{}``. A broken or missing file is no crews, never a crash."""
+    """The crews, or ``{}``. A broken or missing file means no crews, never a crash."""
     try:
         data = json.loads(store_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -67,6 +119,7 @@ def load() -> dict[str, dict[str, Any]]:
 
 
 def save(crews: dict[str, dict[str, Any]]) -> None:
+    """Write the store atomically at mode 0600: it names profiles and boards, nothing secret."""
     path = store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -76,7 +129,8 @@ def save(crews: dict[str, dict[str, Any]]) -> None:
     tmp.replace(path)
 
 
-def crew_for_board(board: Optional[str], crews: dict[str, dict[str, Any]]) -> tuple[str, dict] | None:
+def crew_for_board(board: Optional[str],
+                   crews: dict[str, dict[str, Any]]) -> Optional[tuple[str, dict]]:
     """The (name, crew) that owns ``board``, or None. First match wins; a board has one crew."""
     if not board:
         return None
@@ -86,50 +140,7 @@ def crew_for_board(board: Optional[str], crews: dict[str, dict[str, Any]]) -> tu
     return None
 
 
-# ---------------------------------------------------------------- enforcement
-
-
-def _refusal(tool: str, assignee: str, crew_name: str, board: str, crew: dict) -> str:
-    allowed = ", ".join(crew.get("profiles") or []) or "(nenhum profile)"
-    return (
-        f"crew '{crew_name}' owns board '{board}': profile '{assignee}' is not in it.\n"
-        f"Allowed profiles: {allowed}\n"
-        f"Fix: assign one of those, or add '{assignee}' to the crew, or create the card on a "
-        f"board that belongs to another crew. This call was refused by the hermes-crew plugin "
-        f"({tool})."
-    )
-
-
-def board_required(refusal: str) -> PermissionError:
-    return PermissionError(refusal)
-
-
-def _board_required_message(crews: dict[str, dict[str, Any]]) -> str:
-    if not crews:
-        return (
-            "board is required: pass `board` explicitly (e.g. board='default'). There is no "
-            "silent 'current board' any more — that is how a card ends up on the wrong queue.\n"
-            "No crews are defined yet, so any existing board is accepted."
-        )
-    lines = [f"  {name}: {', '.join(crew.get('boards') or []) or '(no boards)'}"
-             for name, crew in sorted(crews.items())]
-    return ("board is required: pass `board` explicitly. A crew is derived from the board, "
-            "never passed alongside it — two fields that can disagree is a bug, not a control.\n"
-            "Boards by crew:\n" + "\n".join(lines))
-
-
 # ---------------------------------------------------------------- boards (read-only)
-
-
-BOARDS_ENV = "HERMES_BOARDS_ROOT"
-
-
-def boards_root() -> Path:
-    """Where the board directories live. Read-only: nothing here writes core state."""
-    explicit = os.environ.get(BOARDS_ENV)
-    if explicit:
-        return Path(explicit).expanduser()
-    return Path("/opt/data/kanban/boards")
 
 
 def board_meta(slug: str) -> dict[str, Any]:
@@ -142,22 +153,22 @@ def board_meta(slug: str) -> dict[str, Any]:
 
 
 def all_boards() -> dict[str, dict[str, Any]]:
-    """Every board on disk, keyed by slug (the only identity that cannot be ambiguous)."""
-    root = boards_root()
+    """Every board on disk, keyed by slug — the only identity that cannot be ambiguous."""
     try:
-        slugs = [p.name for p in root.iterdir() if (p / "board.json").exists()]
+        slugs = [p.name for p in boards_root().iterdir() if (p / "board.json").exists()]
     except OSError:
         return {}
     return {slug: board_meta(slug) for slug in slugs}
 
 
-def workdir_clash(slug: str, boards: dict[str, dict[str, Any]]) -> str | None:
-    """The other board that shares this board's workdir, or None.
+def workdir_clash(slug: str, boards: dict[str, dict[str, Any]]) -> Optional[str]:
+    """The other board sharing this board's workdir, or None.
 
-    Two boards in one directory means two dispatchers spawning workers into the same
-    checkout: the same work, written twice. Crew membership is irrelevant to that risk.
+    Two boards in one directory means two dispatchers spawning workers into the same checkout:
+    the same work written twice. Crew membership is irrelevant to that risk, so this is checked
+    for every board, crewed or not.
     """
-    mine = (board_meta(slug) or {}).get("default_workdir")
+    mine = (boards.get(slug) or {}).get("default_workdir")
     if not mine:
         return None
     for other, meta in boards.items():
@@ -166,42 +177,41 @@ def workdir_clash(slug: str, boards: dict[str, dict[str, Any]]) -> str | None:
     return None
 
 
-def _name_clash(crew: dict[str, Any], boards: dict[str, dict[str, Any]]) -> list[str]:
-    """Boards inside ONE crew whose display names collide — the ambiguity a reader hits."""
+def name_clashes(slugs: list[str], boards: dict[str, dict[str, Any]]) -> list[str]:
+    """Display names that collide among ``slugs`` — the ambiguity a reader actually hits."""
     seen: dict[str, str] = {}
     clashes: list[str] = []
-    for slug in crew.get("boards") or []:
+    for slug in slugs:
         name = (boards.get(slug) or {}).get("name") or slug
         key = name.strip().lower()
         if key in seen:
-            clashes.append(f"{seen[key]} e {slug} têm o mesmo nome ('{name}')")
+            clashes.append(f"{seen[key]} and {slug} share the name '{name}'")
         else:
             seen[key] = slug
     return clashes
 
 
 def describe_board(slug: str, crews: dict[str, dict[str, Any]]) -> str:
-    """Everything needed to answer 'who works on this board?', with the slug always shown."""
+    """Answer 'who works on this board?'. The slug leads, because it is the identity."""
     meta = board_meta(slug)
     if not meta:
-        return f"board '{slug}' não encontrado em {boards_root()}"
+        return f"board '{slug}' not found under {boards_root()}"
     match = crew_for_board(slug, crews)
     if match:
         crew_name, crew = match
-        crew_line = (f"crew: {crew_name} | crewmates: "
-                     f"{', '.join(crew.get('profiles') or []) or '(nenhum)'}")
+        crew_line = (f"crew:     {crew_name} | crewmates: "
+                     f"{', '.join(crew.get('profiles') or []) or '(none)'}")
     else:
-        crew_line = "crew: nenhuma (board livre)"
-    workdir = meta.get("default_workdir") or "(herdado do perfil)"
+        crew_line = "crew:     none (free board)"
     lines = [
-        f"slug:    {slug}",
-        f"nome:    {meta.get('name') or slug}",
+        f"slug:     {slug}",
+        f"name:     {meta.get('name') or slug}",
         crew_line,
-        f"workdir: {workdir}",
+        f"workdir:  {meta.get('default_workdir') or '(inherited from the profile)'}",
     ]
     clash = workdir_clash(slug, all_boards())
     if clash:
-        lines.append(f"AVISO:   mesmo workdir do board '{clash}' — dois dispatchers no mesmo checkout")
+        lines.append(f"WARNING:  same workdir as board '{clash}' — two dispatchers on one checkout")
     return "\n".join(lines)
 
 
@@ -209,47 +219,37 @@ def find_boards(text: str, crews: dict[str, dict[str, Any]]) -> str:
     """Search by slug or display name; every hit is reported BY SLUG, never by name."""
     needle = text.strip().lower()
     if not needle:
-        return "uso: /crew find <texto>"
+        return "usage: /crew find <text>"
     hits = []
     for slug, meta in sorted(all_boards().items()):
-        name = (meta.get("name") or "").lower()
-        if needle in slug.lower() or needle in name:
+        if needle in slug.lower() or needle in (meta.get("name") or "").lower():
             match = crew_for_board(slug, crews)
-            owner = match[0] if match else "-"
-            hits.append(f"{slug}  | {meta.get('name') or slug}  | crew: {owner}")
+            hits.append(f"{slug}  | {meta.get('name') or slug}  | crew: {match[0] if match else '-'}")
     if not hits:
-        return f"nada casando com '{text}'"
+        return f"nothing matches '{text}'"
     if len(hits) > 1:
-        return ("mais de um board casou — use o SLUG:\n" + "\n".join(hits))
+        return "more than one board matched — address it by SLUG:\n" + "\n".join(hits)
     return "\n".join(hits)
 
 
-STATE_ENV = "HERMES_STATE_DB"
-
-
-def state_db() -> Path:
-    """The state DB of the profile this process runs for, read-only."""
-    explicit = os.environ.get(STATE_ENV)
-    if explicit:
-        return Path(explicit).expanduser()
-    home = os.environ.get("HERMES_HOME") or "/opt/data/profiles/jimmy"
-    return Path(home) / "state.db"
+# ---------------------------------------------------------------- who is calling
 
 
 def caller_profile(session_id: str = "", **_: Any) -> str:
-    """Which profile is making this call.
+    """Which profile is making this call, or ``""`` when it cannot be told.
 
-    `pre_tool_call` carries no profile field (measured: tool_name, args, task_id, session_id,
-    conversation_id, tool_call_id, turn_id, api_request_id), so the caller is resolved from the
-    session row — read-only, never a guess. A worker is unambiguous: its card IS its identity.
+    ``pre_tool_call`` carries no profile field (measured: tool_name, args, task_id, session_id,
+    conversation_id, tool_call_id, turn_id, api_request_id), so the caller is read from the
+    session row — read-only, never inferred. A worker is unambiguous: ``HERMES_KANBAN_TASK`` is
+    set, and the profile running that process is the card's assignee.
     """
-    task = os.environ.get("HERMES_KANBAN_TASK")
-    if task:
+    if os.environ.get("HERMES_KANBAN_TASK"):
         return os.environ.get("HERMES_PROFILE") or ""
-    if not session_id:
+    db = state_db()
+    if not session_id or db is None:
         return ""
     try:
-        con = sqlite3.connect(f"file:{state_db()}?mode=ro", uri=True, timeout=2)
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
     except sqlite3.Error:
         return ""
     try:
@@ -258,14 +258,18 @@ def caller_profile(session_id: str = "", **_: Any) -> str:
         return ""
     finally:
         con.close()
-    return (row[0] if row and isinstance(row[0], str) else "")
+    return row[0] if row and isinstance(row[0], str) else ""
+
+
+# ---------------------------------------------------------------- crew rules
 
 
 def can_call(crew: dict[str, Any], caller: str, callee: str) -> bool:
-    """Is ``caller`` allowed to assign work to ``callee`` inside this crew?
+    """May ``caller`` route work to ``callee`` inside this crew?
 
-    Absent ``can_call`` keeps today's behaviour (any crewmate may assign to any crewmate).
-    Present, it is a strict allowlist: a caller that is not named can call nobody.
+    Absent ``can_call`` keeps the default: any crewmate may assign to any crewmate. Present, it
+    is a strict allowlist — a caller that is not named can call nobody, the only reading that
+    cannot be argued about.
     """
     edges = crew.get("can_call")
     if not isinstance(edges, dict):
@@ -273,16 +277,22 @@ def can_call(crew: dict[str, Any], caller: str, callee: str) -> bool:
     return callee in (edges.get(caller) or [])
 
 
-def profiles_root() -> Path:
-    """Where the profiles live. Read-only."""
-    return Path(os.environ.get("HERMES_PROFILES_ROOT") or "/opt/data/profiles")
+def return_target(crew: dict[str, Any]) -> tuple[str, str]:
+    """(mode, to) for handing a finished card's answer back. Modes: ``card`` and ``off``."""
+    spec = crew.get("return")
+    if not isinstance(spec, dict):
+        spec = {}
+    return str(spec.get("mode") or "off").strip().lower(), str(spec.get("to") or "").strip()
 
 
 def plugin_enabled(profile: str) -> bool:
-    """Does this profile have kanban-plus in `plugins.enabled` and not in `plugins.disabled`?"""
-    cfg = profiles_root() / profile / "config.yaml"
+    """Is kanban-plus in this profile's ``plugins.enabled`` and not in ``plugins.disabled``?
+
+    A two-list reader, not a YAML parser: PyYAML is not installed in this runtime, and the only
+    fact needed is which names sit under those two keys of the top-level ``plugins`` block.
+    """
     try:
-        text = cfg.read_text(encoding="utf-8")
+        text = (profiles_root() / profile / "config.yaml").read_text(encoding="utf-8")
     except OSError:
         return False
     enabled: set[str] = set()
@@ -301,36 +311,64 @@ def plugin_enabled(profile: str) -> bool:
         stripped = line.strip()
         if stripped == "enabled:":
             current = enabled
-            continue
-        if stripped == "disabled:":
+        elif stripped == "disabled:":
             current = disabled
-            continue
-        if stripped.startswith("- ") and current is not None:
+        elif stripped.startswith("- ") and current is not None:
             current.add(stripped[2:].strip().strip("'\""))
     return "kanban-plus" in enabled and "kanban-plus" not in disabled
 
 
 def coverage(crew: dict[str, Any]) -> list[str]:
-    """Crewmates without the plugin: each one is a hole in one of the three enforcement points."""
+    """Crewmates without the plugin — each one is a hole in one of the three rules."""
     return [p for p in (crew.get("profiles") or []) if not plugin_enabled(p)]
 
 
-def return_target(crew: dict[str, Any]) -> tuple[str, str]:
-    """(mode, to) for handing the answer back inside this crew. mode: card | off."""
-    spec = crew.get("return")
-    if not isinstance(spec, dict):
-        spec = {}
-    mode = str(spec.get("mode") or "off").strip().lower()
-    to = str(spec.get("to") or "").strip()
-    return (mode, to)
+# ---------------------------------------------------------------- enforcement helpers
+
+
+def _refusal(crew_name: str, board: str, crew: dict, reason: str, fix: str) -> PermissionError:
+    allowed = ", ".join(crew.get("profiles") or []) or "(no profiles)"
+    return PermissionError(
+        f"crew '{crew_name}' owns board '{board}': {reason}\n"
+        f"Allowed profiles: {allowed}\n"
+        f"Fix: {fix}"
+    )
+
+
+def _board_required_message(crews: dict[str, dict[str, Any]]) -> str:
+    head = ("board is required: pass `board` explicitly. A crew is derived from the board and "
+            "never passed alongside it — two fields that can disagree is a bug, not a control.")
+    if not crews:
+        return head + "\nNo crews are defined yet, so any existing board is accepted."
+    listing = "\n".join(f"  {name}: {', '.join(crew.get('boards') or []) or '(no boards)'}"
+                        for name, crew in sorted(crews.items()))
+    return head + "\nBoards by crew:\n" + listing
+
+
+def _hermes_bin() -> str:
+    """Absolute, never bare `hermes`: a dispatcher or worker may not have it on PATH, and a
+    block that silently does nothing is worse than no rule at all."""
+    return os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/opt/hermes/bin/hermes"
+
+
+def _run_kanban(argv: list[str], what: str) -> None:
+    """Run one board command and make a failure loud instead of silent."""
+    try:
+        result = subprocess.run(argv, check=False, timeout=60, capture_output=True, text=True)
+        if result.returncode != 0:
+            logger.error("kanban-plus: %s FAILED (rc=%s): %s", what, result.returncode,
+                         (result.stderr or "").strip()[:300])
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("kanban-plus: could not run %s", what)
+
+
+# ---------------------------------------------------------------- enforcement
 
 
 def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> None:
-    """Refuse an assignment that does not name a board, or names one whose crew the
-    assignee is not in.
+    """Refuse an assignment that names no board, an outsider, or a profile the caller may not call.
 
-    Raises ``PermissionError``: Hermes' ``pre_tool_call`` hooks are fail-closed, so raising IS
-    the block. Never returns a value — the contract is "raise or let it through".
+    Raises ``PermissionError``: ``pre_tool_call`` is fail-closed, so raising IS the block.
     """
     if tool_name not in ASSIGN_TOOLS or not isinstance(args, dict):
         return
@@ -338,99 +376,89 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
 
     board = args.get("board")
     if not isinstance(board, str) or not board.strip():
-        # A real card context (a worker acting on its own card) may inherit the board; a
-        # global default may not. Nothing else counts as naming the board.
+        # A card context may inherit the board; a global default may not.
         board = os.environ.get("HERMES_KANBAN_BOARD")
     if not isinstance(board, str) or not board.strip():
-        raise board_required(_board_required_message(crews))
+        raise PermissionError(_board_required_message(crews))
     board = board.strip()
 
-    # One directory, one board: two boards sharing a workdir means two dispatchers spawning
-    # workers into the same checkout. That risk does not care about crews, so the rule is
-    # checked for every board, crewed or not.
     clash = workdir_clash(board, all_boards())
     if clash:
         raise PermissionError(
             f"board '{board}' shares its workdir with board '{clash}'. Two boards on one "
-            f"directory spawn two workers into the same checkout. Give one of them its own "
-            f"directory (hermes kanban boards set-default-workdir) before assigning work."
+            f"directory spawn two workers into the same checkout — separate them with "
+            f"`hermes kanban boards set-default-workdir` before assigning work."
         )
 
     assignee = args.get("assignee")
     if not isinstance(assignee, str) or not assignee.strip():
         return
+    assignee = assignee.strip()
+
     match = crew_for_board(board, crews)
     if match is None:
-        return  # a board nobody claimed is free, exactly as today
+        return  # a board no crew claimed stays free, exactly as before
     crew_name, crew = match
-    if assignee.strip() not in (crew.get("profiles") or []):
-        raise PermissionError(_refusal(tool_name, assignee.strip(), crew_name, board, crew))
+    if assignee not in (crew.get("profiles") or []):
+        raise _refusal(crew_name, board, crew,
+                       f"profile '{assignee}' is not a member of it.",
+                       f"assign a member, or add '{assignee}' to crew '{crew_name}'.")
 
     # "Who may call whom" is a rule OF THE CREW, not of the profile: the same profile can be a
-    # lead in one crew and a leaf in another. The caller is read from the session row because
-    # `pre_tool_call` carries no profile field.
+    # lead in one crew and a leaf in another.
     caller = caller_profile(session_id=str(kw.get("session_id") or ""))
     if not caller:
-        logger.warning(
-            "kanban-plus: caller profile unknown for an assignment on board '%s' (crew '%s'); "
-            "can_call not enforced on this call", board, crew_name)
-    elif not can_call(crew, caller, assignee.strip()):
+        logger.warning("kanban-plus: caller unknown on board '%s' (crew '%s'); can_call not "
+                       "enforced on this call", board, crew_name)
+        return
+    if not can_call(crew, caller, assignee):
         edges = crew.get("can_call") or {}
-        allowed = ", ".join(edges.get(caller) or []) or "(ninguém)"
+        allowed = ", ".join(edges.get(caller) or []) or "(nobody)"
         raise PermissionError(
-            f"crew '{crew_name}': profile '{caller}' cannot assign work to '{assignee.strip()}'.\n"
-            f"What '{caller}' may call: {allowed}\n"
-            f"Fix: assign to one of those, or add the edge with /crew can {crew_name} {caller} "
-            f"{assignee.strip()}."
+            f"crew '{crew_name}': profile '{caller}' may not route work to '{assignee}'.\n"
+            f"What '{caller}' may call in this crew: {allowed}\n"
+            f"Fix: assign to one of those, or add the edge with "
+            f"`/crew can {crew_name} {caller} {assignee}`."
         )
 
 
-def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "", **_: Any) -> None:
+def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "",
+                          **_: Any) -> None:
     """Block a card that reached the dispatcher with a profile outside its crew.
 
-    Covers the CLI and the dashboard, where ``pre_tool_call`` never fires. Runs in the
-    dispatcher right before the spawn, so the block lands on a card that has not worked yet.
+    Covers the CLI and the dashboard, where no tool hook fires. Runs in the dispatcher right
+    before the spawn, so the block lands on a card that has not worked yet.
     """
     if not task_id:
         return
     board = board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
-    crews = load()
-    match = crew_for_board(board, crews)
+    match = crew_for_board(board, load())
     if match is None:
         return
     crew_name, crew = match
     if profile_name and profile_name in (crew.get("profiles") or []):
         return
-    reason = _refusal("kanban_task_claimed", profile_name or "(unknown)", crew_name, board, crew)
-    # Absolute path first: a dispatcher or worker may run with a PATH that does not include
-    # /opt/hermes/bin, and a block that silently fails is worse than no rule at all.
-    hermes = os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/opt/hermes/bin/hermes"
-    try:
-        result = subprocess.run([hermes, "kanban", "--board", board, "block", task_id, "--kind",
-                                 "needs_input", reason], check=False, timeout=30,
-                                capture_output=True, text=True)
-        if result.returncode != 0:
-            logger.error("kanban-plus: block of %s on board %s FAILED (rc=%s): %s",
-                         task_id, board, result.returncode, (result.stderr or "").strip()[:300])
-    except (OSError, subprocess.SubprocessError):
-        logger.exception("kanban-plus: could not block %s on board %s", task_id, board)
+    reason = _refusal(crew_name, board, crew,
+                      f"profile '{profile_name or '(unknown)'}' is not a member of it.",
+                      f"assign a member of '{crew_name}' and reclaim the card.")
+    _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
+                 "--kind", "needs_input", str(reason)],
+                f"block of {task_id} on board {board}")
 
 
 def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
                      assignee: str = "", summary: str = "", **_: Any) -> None:
-    """Give the completed card's answer back inside the crew, as the crew declared.
+    """Hand a finished card's answer back inside the crew, as the crew declared.
 
-    `kanban_task_completed` fires in the WORKER process, so the worker's profile must carry
-    this plugin; without it the crew's return rule simply does not run (measured limitation,
-    not an assumption). Mode `card` files a new card for the recipient — the dispatcher then
-    executes it like any other; mode `off` does nothing. The return edge is subject to the
-    same `can_call` allowlist, which is what stops an A→B→A loop nobody authorized.
+    Fires in the WORKER process, so the worker's profile must carry this plugin; without it the
+    crew's return rule does not run at all (measured limitation, not an assumption). ``card``
+    files a new card for the recipient, which the dispatcher then executes like any other; the
+    return edge obeys the same allowlist, which is what stops an unauthorized A->B->A.
     """
     if not task_id:
         return
     board = board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
-    crews = load()
-    match = crew_for_board(board, crews)
+    match = crew_for_board(board, load())
     if match is None:
         return
     crew_name, crew = match
@@ -438,7 +466,7 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
     if mode != "card" or not to:
         return
     if to not in (crew.get("profiles") or []):
-        logger.warning("kanban-plus: crew '%s' returns to '%s', who is not a crewmate; skipped",
+        logger.warning("kanban-plus: crew '%s' returns to '%s', who is not a member; skipped",
                        crew_name, to)
         return
     author = profile_name or assignee
@@ -446,167 +474,165 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
         logger.warning("kanban-plus: crew '%s' has no edge '%s -> %s'; return skipped",
                        crew_name, author, to)
         return
-    hermes = os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/opt/hermes/bin/hermes"
-    title = f"retorno de {task_id}: {author or 'worker'}"
-    try:
-        result = subprocess.run(
-            [hermes, "kanban", "--board", board, "create", title, "--assignee", to,
-             "--body", summary or "(o card original fechou sem summary)"],
-            check=False, timeout=60, capture_output=True, text=True)
-        if result.returncode != 0:
-            logger.error("kanban-plus: return card for %s FAILED (rc=%s): %s",
-                         task_id, result.returncode, (result.stderr or "").strip()[:300])
-    except (OSError, subprocess.SubprocessError):
-        logger.exception("kanban-plus: could not file the return card for %s", task_id)
+    _run_kanban([_hermes_bin(), "kanban", "--board", board, "create",
+                 f"return of {task_id}: {author or 'worker'}", "--assignee", to,
+                 "--body", summary or "(the original card closed without a summary)"],
+                f"return card for {task_id}")
 
 
 # ---------------------------------------------------------------- /crew
 
 
-def _usage() -> str:
-    return (
-        "crew — tripulações do kanban\n"
-        "  /crew list\n"
-        "  /crew board <slug>          quem trabalha neste board\n"
-        "  /crew find <texto>          procura board por nome/slug (responde em slug)\n"
-        "  /crew new <name>\n"
-        "  /crew profiles <name> <p1,p2,...>\n"
-        "  /crew boards <name> <b1,b2,...>\n"
-        "  /crew rm <name>\n"
-    )
+USAGE = (
+    "crew — kanban crews\n"
+    "  /crew list                          crews, with plugin coverage\n"
+    "  /crew board <slug>                  who works on this board\n"
+    "  /crew find <text>                   search boards, answered in slugs\n"
+    "  /crew new <name>\n"
+    "  /crew profiles <name> <p1,p2,...>\n"
+    "  /crew boards <name> <b1,b2,...>\n"
+    "  /crew can <name> <caller> <callee,callee> | - to clear\n"
+    "  /crew return <name> card <profile> | off\n"
+    "  /crew rm <name>"
+)
+
+
+def _cmd_can(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
+    """`/crew can <crew> <caller> <callee,callee>` — set one caller's allowlist. `-` clears it."""
+    if len(parts) < 4:
+        return "usage: /crew can <crew> <caller> <callee,callee> | - to clear"
+    name, caller = parts[1], parts[2]
+    if name not in crews:
+        return f"crew '{name}' does not exist"
+    crew = crews[name]
+    people = crew.get("profiles") or []
+    if caller not in people:
+        return f"'{caller}' is not a member of '{name}'. Members: {', '.join(people) or '-'}"
+    edges = crew.get("can_call")
+    if not isinstance(edges, dict):
+        edges = {}
+    targets = [t.strip() for t in ",".join(parts[3:]).split(",") if t.strip()]
+    if targets == ["-"]:
+        edges.pop(caller, None)
+    else:
+        outsiders = [t for t in targets if t not in people]
+        if outsiders:
+            return (f"not members of '{name}': {', '.join(outsiders)}. "
+                    f"Members: {', '.join(people)}")
+        edges[caller] = targets
+    crew["can_call"] = edges
+    save(crews)
+    if not edges:
+        return f"crew '{name}': can_call is empty — any member may call any member"
+    return "crew '{}' can_call: {}".format(
+        name, "; ".join(f"{k} -> {', '.join(v)}" for k, v in sorted(edges.items())))
+
+
+def _cmd_return(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
+    """`/crew return <crew> card <profile> | off` — how a finished card hands its answer back."""
+    if len(parts) < 3:
+        return "usage: /crew return <crew> card <profile> | off"
+    name, mode = parts[1], parts[2].lower()
+    if name not in crews:
+        return f"crew '{name}' does not exist"
+    crew = crews[name]
+    if mode in {"off", "none"}:
+        crew["return"] = {"mode": "off", "to": ""}
+        save(crews)
+        return f"crew '{name}': return is off"
+    if mode != "card" or len(parts) < 4:
+        return "usage: /crew return <crew> card <profile> | off"
+    to = parts[3]
+    if to not in (crew.get("profiles") or []):
+        return f"'{to}' is not a member of '{name}'"
+    crew["return"] = {"mode": "card", "to": to}
+    save(crews)
+    return f"crew '{name}': a finished card files a return card for '{to}'"
+
+
+def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -> str:
+    """`/crew boards <crew> <b1,b2,...>` — refuses a shared workdir or a duplicate name."""
+    boards = all_boards()
+    shared = [f"{b} and {workdir_clash(b, boards)}" for b in items if workdir_clash(b, boards)]
+    if shared:
+        return ("REFUSED — shared workdir: " + "; ".join(shared) +
+                "\nSeparate the directories with `hermes kanban boards set-default-workdir`.")
+    dupes = name_clashes(items, boards)
+    if dupes:
+        return (f"REFUSED — duplicate names inside '{name}': " + "; ".join(dupes) +
+                "\nRename one board with `hermes kanban boards rename`: the slug routes, but a "
+                "repeated name is what makes a person or an agent pick the wrong board.")
+    others = {b: n for n, c in crews.items() if n != name for b in (c.get("boards") or [])}
+    taken = [b for b in items if b in others]
+    crews[name]["boards"] = items
+    save(crews)
+    note = (f"\nnote: {', '.join(taken)} already belong to another crew; first match wins"
+            if taken else "")
+    return f"crew '{name}': boards = {items}{note}"
 
 
 def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
-    """The ``/crew`` slash command. Mutations go straight to the store; the plugin re-reads it."""
+    """The ``/crew`` slash command. Mutations write the store; the hooks re-read it."""
     text = (command or "").strip()
     if args and isinstance(args, dict):
         text = text or str(args.get("args") or "")
     parts = text.split()
     if not parts:
-        return _usage()
+        return USAGE
     crews = load()
+
+    if parts[0] in {"list", "ls"}:
+        if not crews:
+            return "no crews yet. Use: /crew new <name>"
+        out = []
+        for name, crew in sorted(crews.items()):
+            missing = coverage(crew)
+            state = (f"  WARNING: without kanban-plus: {', '.join(missing)}" if missing
+                     else "  ok: full coverage")
+            out.append(f"{name}: profiles=[{', '.join(crew.get('profiles') or []) or '-'}] "
+                       f"boards=[{', '.join(crew.get('boards') or []) or '-'}]\n{state}")
+        return "\n".join(out)
     if parts[0] in {"board", "who"}:
-        if len(parts) < 2:
-            return "uso: /crew board <slug>"
-        return describe_board(parts[1], crews)
+        return describe_board(parts[1], crews) if len(parts) > 1 else "usage: /crew board <slug>"
     if parts[0] in {"find", "search"}:
         return find_boards(" ".join(parts[1:]), crews)
     if parts[0] == "can":
-        # /crew can <crew> <from> <to,to,...>   |   /crew can <crew> <from> -   (limpa a aresta)
-        if len(parts) < 4:
-            return "uso: /crew can <crew> <quem_chama> <quem_pode,quem_pode> | - para limpar"
-        name, caller = parts[1], parts[2]
-        if name not in crews:
-            return f"crew '{name}' não existe"
-        crew = crews[name]
-        people = crew.get("profiles") or []
-        if caller not in people:
-            return f"'{caller}' não é crewmate de '{name}'. Crewmates: {', '.join(people) or '-'}"
-        edges = crew.get("can_call")
-        if not isinstance(edges, dict):
-            edges = {}
-        targets = [t.strip() for t in ",".join(parts[3:]).split(",") if t.strip()]
-        if targets == ["-"]:
-            edges.pop(caller, None)
-        else:
-            outsiders = [t for t in targets if t not in people]
-            if outsiders:
-                return (f"não são crewmates de '{name}': {', '.join(outsiders)}. "
-                        f"Crewmates: {', '.join(people)}")
-            edges[caller] = targets
-        crew["can_call"] = edges
-        save(crews)
-        if not edges:
-            return f"crew '{name}': can_call vazio — qualquer crewmate pode chamar qualquer um"
-        resumo = "; ".join(f"{k} -> {', '.join(v)}" for k, v in sorted(edges.items())) or "-"
-        return f"crew '{name}' can_call: {resumo}"
-    if parts[0] in {"return", "devolver"}:
-        # /crew return <crew> off   |   /crew return <crew> card <profile>
-        if len(parts) < 3:
-            return "uso: /crew return <crew> off | card <profile>"
-        name, mode = parts[1], parts[2].lower()
-        if name not in crews:
-            return f"crew '{name}' não existe"
-        crew = crews[name]
-        if mode in {"off", "none"}:
-            crew["return"] = {"mode": "off", "to": ""}
-            save(crews)
-            return f"crew '{name}': retorno desligado"
-        if mode != "card" or len(parts) < 4:
-            return "uso: /crew return <crew> card <profile>"
-        to = parts[3]
-        if to not in (crew.get("profiles") or []):
-            return f"'{to}' não é crewmate de '{name}'"
-        crew["return"] = {"mode": "card", "to": to}
-        save(crews)
-        return f"crew '{name}': ao concluir, cria card de retorno para '{to}'"
-    if parts[0] in {"list", "ls"}:
-        if not crews:
-            return "nenhuma crew. Use: /crew new <nome>"
-        lines = []
-        for name, crew in sorted(crews.items()):
-            missing = coverage(crew)
-            warn = f"  ⚠ sem kanban-plus: {', '.join(missing)}" if missing else "  ✓ cobertura completa"
-            lines.append(
-                f"{name}: profiles=[{', '.join(crew.get('profiles') or []) or '-'}] "
-                f"boards=[{', '.join(crew.get('boards') or []) or '-'}]\n{warn}"
-            )
-        return "\n".join(lines)
+        return _cmd_can(crews, parts)
+    if parts[0] == "return":
+        return _cmd_return(crews, parts)
+
     verb, rest = parts[0], parts[1:]
     if verb == "new":
         if not rest:
-            return _usage()
+            return USAGE
         name = rest[0]
         if name in crews:
-            return f"crew '{name}' já existe"
+            return f"crew '{name}' already exists"
         crews[name] = {"profiles": [], "boards": []}
         save(crews)
-        return f"crew '{name}' criada"
+        return f"crew '{name}' created"
     if verb in {"profiles", "boards"}:
         if len(rest) < 2:
-            return _usage()
+            return USAGE
         name, values = rest[0], rest[1]
         if name not in crews:
-            return f"crew '{name}' não existe (use /crew new {name})"
+            return f"crew '{name}' does not exist (use /crew new {name})"
         items = [v.strip() for v in values.split(",") if v.strip()]
-        if verb == "profiles":
-            clashes = [b for b in crews[name].get("boards") or [] if b in items]
-            crews[name]["profiles"] = items
-        else:
-            owned = {b: n for n, c in crews.items() if n != name for b in (c.get("boards") or [])}
-            clashes = [b for b in items if b in owned]
-            # One directory, one board — refused here, not just warned: a second board on a
-            # checkout is the failure that costs work, and it is cheap to prevent at this seam.
-            dir_clashes = [f"{b} e {workdir_clash(b, all_boards())}" for b in items
-                           if workdir_clash(b, all_boards())]
-            if dir_clashes:
-                return ("RECUSADO — workdir compartilhado: " + "; ".join(dir_clashes) +
-                        "\nSepare os diretórios (hermes kanban boards set-default-workdir) antes.")
-            crews[name]["boards"] = items
-            by_name = {b: (all_boards().get(b) or {}).get("name") or b for b in items}
-            name_clashes = _name_clash({"boards": items}, {b: {"name": n} for b, n in by_name.items()})
-            if name_clashes:
-                return (f"RECUSADO — nomes iguais dentro de '{name}': " + "; ".join(name_clashes) +
-                        "\nRenomeie um dos boards (hermes kanban boards rename) — slug é o que roteia, "
-                        "mas nome repetido faz humano e agente escolherem errado.")
-        if clashes:
-            return (f"atenção: {', '.join(clashes)} já pertencem a outra crew — "
-                    f"gravado mesmo assim em '{name}', mas o primeiro match vence na checagem")
+        if verb == "boards":
+            return _cmd_boards(crews, name, items)
+        crews[name]["profiles"] = items
         save(crews)
         missing = coverage(crews[name])
-        aviso = (f"\n⚠ sem kanban-plus (as regras não valem lá): {', '.join(missing)}"
-                 if missing and verb == "profiles" else "")
-        return f"crew '{name}': {verb} = {items}{aviso}"
+        note = (f"\nWARNING: without kanban-plus (the rules do not apply there): "
+                f"{', '.join(missing)}" if missing else "")
+        return f"crew '{name}': profiles = {items}{note}"
     if verb in {"rm", "remove", "delete"}:
         if not rest or rest[0] not in crews:
-            return _usage()
+            return USAGE
         crews.pop(rest[0])
         save(crews)
-        return f"crew '{rest[0]}' removida"
-    return _usage()
-
-
-# ---------------------------------------------------------------- registration
+        return f"crew '{rest[0]}' removed"
+    return USAGE
 
 
 def register(ctx) -> None:
@@ -614,4 +640,4 @@ def register(ctx) -> None:
     ctx.register_hook("kanban_task_claimed", block_violating_claim)
     ctx.register_hook("kanban_task_completed", hand_answer_back)
     ctx.register_command("crew", handler=handle_command,
-                         description="Crews do kanban: profiles, boards, quem chama quem, retorno.")
+                         description="Kanban crews: profiles, boards, who may call whom, returns.")
