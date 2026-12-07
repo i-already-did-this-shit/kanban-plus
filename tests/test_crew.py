@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s tests -v
 """
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -144,6 +145,84 @@ class CrewTest(unittest.TestCase):
         self.assertIn("jimmy", crew.handle_command("list"))
         self.assertIn("removida", crew.handle_command("rm payments"))
         self.assertEqual(crew.load(), {})
+
+
+class BoardsTest(unittest.TestCase):
+    """The read-only board view and the two ambiguity rules."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        os.environ["HERMES_CREW_FILE"] = str(self.root / "crews.json")
+        os.environ["HERMES_BOARDS_ROOT"] = str(self.root / "boards")
+        for slug, name, workdir in (
+            ("alpha", "Payments", "/work/pay"),
+            ("beta", "Payments", "/work/pay"),      # same display name AND same dir as alpha
+            ("gamma", "Reports", "/work/rep"),
+        ):
+            d = self.root / "boards" / slug
+            d.mkdir(parents=True)
+            (d / "board.json").write_text(
+                json.dumps({"slug": slug, "name": name, "default_workdir": workdir}),
+                encoding="utf-8")
+
+    def tearDown(self):
+        for key in ("HERMES_CREW_FILE", "HERMES_BOARDS_ROOT"):
+            os.environ.pop(key, None)
+        self.tmp.cleanup()
+
+    def test_board_meta_is_read_only_view(self):
+        self.assertEqual(crew.board_meta("gamma")["name"], "Reports")
+        self.assertEqual(crew.board_meta("nope"), {})
+
+    def test_describe_board_answers_crew_and_crewmates(self):
+        crew.save({"pay": {"profiles": ["jimmy", "reviewer"], "boards": ["gamma"]}})
+        out = crew.describe_board("gamma", crew.load())
+        self.assertIn("crew: pay", out)
+        self.assertIn("crewmates: jimmy, reviewer", out)
+        self.assertIn("/work/rep", out)
+
+    def test_describe_board_flags_shared_workdir(self):
+        out = crew.describe_board("alpha", {})
+        self.assertIn("mesmo workdir do board 'beta'", out)
+
+    def test_assignment_refused_when_two_boards_share_a_directory(self):
+        with self.assertRaises(PermissionError) as ctx:
+            crew.guard_tool_call("kanban_create", {"board": "alpha", "assignee": "jimmy"})
+        self.assertIn("shares its workdir", str(ctx.exception))
+
+    def test_assignment_fine_on_a_board_with_its_own_directory(self):
+        crew.guard_tool_call("kanban_create", {"board": "gamma", "assignee": "jimmy"})
+
+    def test_crew_boards_refuses_shared_workdir(self):
+        crew.handle_command("new pay")
+        out = crew.handle_command("boards pay alpha,beta")
+        self.assertIn("RECUSADO", out)
+        self.assertEqual(crew.load()["pay"]["boards"], [])
+
+    def test_crew_boards_refuses_duplicate_names_inside_the_crew(self):
+        crew.handle_command("new pay")
+        # alpha and gamma: different dirs, so only the name rule can stop them
+        (self.root / "boards" / "alpha" / "board.json").write_text(
+            json.dumps({"slug": "alpha", "name": "Payments", "default_workdir": "/work/a2"}),
+            encoding="utf-8")
+        (self.root / "boards" / "gamma" / "board.json").write_text(
+            json.dumps({"slug": "gamma", "name": "payments", "default_workdir": "/work/g2"}),
+            encoding="utf-8")
+        out = crew.handle_command("boards pay alpha,gamma")
+        self.assertIn("RECUSADO", out)
+        self.assertIn("mesmo nome", out)
+
+    def test_find_returns_slugs_and_flags_ambiguity(self):
+        out = crew.find_boards("payments", {})
+        self.assertIn("alpha", out)
+        self.assertIn("beta", out)
+        self.assertIn("use o SLUG", out)
+
+    def test_find_single_hit(self):
+        out = crew.find_boards("reports", {})
+        self.assertIn("gamma", out)
+        self.assertNotIn("use o SLUG", out)
 
 
 if __name__ == "__main__":

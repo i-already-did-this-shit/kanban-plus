@@ -116,6 +116,112 @@ def _board_required_message(crews: dict[str, dict[str, Any]]) -> str:
             "Boards by crew:\n" + "\n".join(lines))
 
 
+# ---------------------------------------------------------------- boards (read-only)
+
+
+BOARDS_ENV = "HERMES_BOARDS_ROOT"
+
+
+def boards_root() -> Path:
+    """Where the board directories live. Read-only: nothing here writes core state."""
+    explicit = os.environ.get(BOARDS_ENV)
+    if explicit:
+        return Path(explicit).expanduser()
+    return Path("/opt/data/kanban/boards")
+
+
+def board_meta(slug: str) -> dict[str, Any]:
+    """``board.json`` for one board, or ``{}``. Core owns the file; we only read it."""
+    try:
+        data = json.loads((boards_root() / slug / "board.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def all_boards() -> dict[str, dict[str, Any]]:
+    """Every board on disk, keyed by slug (the only identity that cannot be ambiguous)."""
+    root = boards_root()
+    try:
+        slugs = [p.name for p in root.iterdir() if (p / "board.json").exists()]
+    except OSError:
+        return {}
+    return {slug: board_meta(slug) for slug in slugs}
+
+
+def workdir_clash(slug: str, boards: dict[str, dict[str, Any]]) -> str | None:
+    """The other board that shares this board's workdir, or None.
+
+    Two boards in one directory means two dispatchers spawning workers into the same
+    checkout: the same work, written twice. Crew membership is irrelevant to that risk.
+    """
+    mine = (board_meta(slug) or {}).get("default_workdir")
+    if not mine:
+        return None
+    for other, meta in boards.items():
+        if other != slug and (meta or {}).get("default_workdir") == mine:
+            return other
+    return None
+
+
+def _name_clash(crew: dict[str, Any], boards: dict[str, dict[str, Any]]) -> list[str]:
+    """Boards inside ONE crew whose display names collide — the ambiguity a reader hits."""
+    seen: dict[str, str] = {}
+    clashes: list[str] = []
+    for slug in crew.get("boards") or []:
+        name = (boards.get(slug) or {}).get("name") or slug
+        key = name.strip().lower()
+        if key in seen:
+            clashes.append(f"{seen[key]} e {slug} têm o mesmo nome ('{name}')")
+        else:
+            seen[key] = slug
+    return clashes
+
+
+def describe_board(slug: str, crews: dict[str, dict[str, Any]]) -> str:
+    """Everything needed to answer 'who works on this board?', with the slug always shown."""
+    meta = board_meta(slug)
+    if not meta:
+        return f"board '{slug}' não encontrado em {boards_root()}"
+    match = crew_for_board(slug, crews)
+    if match:
+        crew_name, crew = match
+        crew_line = (f"crew: {crew_name} | crewmates: "
+                     f"{', '.join(crew.get('profiles') or []) or '(nenhum)'}")
+    else:
+        crew_line = "crew: nenhuma (board livre)"
+    workdir = meta.get("default_workdir") or "(herdado do perfil)"
+    lines = [
+        f"slug:    {slug}",
+        f"nome:    {meta.get('name') or slug}",
+        crew_line,
+        f"workdir: {workdir}",
+    ]
+    clash = workdir_clash(slug, all_boards())
+    if clash:
+        lines.append(f"AVISO:   mesmo workdir do board '{clash}' — dois dispatchers no mesmo checkout")
+    return "\n".join(lines)
+
+
+def find_boards(text: str, crews: dict[str, dict[str, Any]]) -> str:
+    """Search by slug or display name; every hit is reported BY SLUG, never by name."""
+    needle = text.strip().lower()
+    if not needle:
+        return "uso: /crew find <texto>"
+    hits = []
+    for slug, meta in sorted(all_boards().items()):
+        name = (meta.get("name") or "").lower()
+        if needle in slug.lower() or needle in name:
+            match = crew_for_board(slug, crews)
+            owner = match[0] if match else "-"
+            hits.append(f"{slug}  | {meta.get('name') or slug}  | crew: {owner}")
+    if not hits:
+        return f"nada casando com '{text}'"
+    if len(hits) > 1:
+        return ("mais de um board casou — use o SLUG:\n" + "\n".join(hits))
+    return "\n".join(hits)
+
+
 def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **_: Any) -> None:
     """Refuse an assignment that does not name a board, or names one whose crew the
     assignee is not in.
@@ -135,6 +241,17 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **_: Any) 
     if not isinstance(board, str) or not board.strip():
         raise board_required(_board_required_message(crews))
     board = board.strip()
+
+    # One directory, one board: two boards sharing a workdir means two dispatchers spawning
+    # workers into the same checkout. That risk does not care about crews, so the rule is
+    # checked for every board, crewed or not.
+    clash = workdir_clash(board, all_boards())
+    if clash:
+        raise PermissionError(
+            f"board '{board}' shares its workdir with board '{clash}'. Two boards on one "
+            f"directory spawn two workers into the same checkout. Give one of them its own "
+            f"directory (hermes kanban boards set-default-workdir) before assigning work."
+        )
 
     assignee = args.get("assignee")
     if not isinstance(assignee, str) or not assignee.strip():
@@ -181,6 +298,8 @@ def _usage() -> str:
     return (
         "crew — tripulações do kanban\n"
         "  /crew list\n"
+        "  /crew board <slug>          quem trabalha neste board\n"
+        "  /crew find <texto>          procura board por nome/slug (responde em slug)\n"
         "  /crew new <name>\n"
         "  /crew profiles <name> <p1,p2,...>\n"
         "  /crew boards <name> <b1,b2,...>\n"
@@ -194,8 +313,16 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
     if args and isinstance(args, dict):
         text = text or str(args.get("args") or "")
     parts = text.split()
-    if not parts or parts[0] in {"list", "ls"}:
-        crews = load()
+    if not parts:
+        return _usage()
+    crews = load()
+    if parts[0] in {"board", "who"}:
+        if len(parts) < 2:
+            return "uso: /crew board <slug>"
+        return describe_board(parts[1], crews)
+    if parts[0] in {"find", "search"}:
+        return find_boards(" ".join(parts[1:]), crews)
+    if parts[0] in {"list", "ls"}:
         if not crews:
             return "nenhuma crew. Use: /crew new <nome>"
         lines = []
@@ -206,7 +333,6 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
             )
         return "\n".join(lines)
     verb, rest = parts[0], parts[1:]
-    crews = load()
     if verb == "new":
         if not rest:
             return _usage()
@@ -229,7 +355,20 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         else:
             owned = {b: n for n, c in crews.items() if n != name for b in (c.get("boards") or [])}
             clashes = [b for b in items if b in owned]
+            # One directory, one board — refused here, not just warned: a second board on a
+            # checkout is the failure that costs work, and it is cheap to prevent at this seam.
+            dir_clashes = [f"{b} e {workdir_clash(b, all_boards())}" for b in items
+                           if workdir_clash(b, all_boards())]
+            if dir_clashes:
+                return ("RECUSADO — workdir compartilhado: " + "; ".join(dir_clashes) +
+                        "\nSepare os diretórios (hermes kanban boards set-default-workdir) antes.")
             crews[name]["boards"] = items
+            by_name = {b: (all_boards().get(b) or {}).get("name") or b for b in items}
+            name_clashes = _name_clash({"boards": items}, {b: {"name": n} for b, n in by_name.items()})
+            if name_clashes:
+                return (f"RECUSADO — nomes iguais dentro de '{name}': " + "; ".join(name_clashes) +
+                        "\nRenomeie um dos boards (hermes kanban boards rename) — slug é o que roteia, "
+                        "mas nome repetido faz humano e agente escolherem errado.")
         if clashes:
             return (f"atenção: {', '.join(clashes)} já pertencem a outra crew — "
                     f"gravado mesmo assim em '{name}', mas o primeiro match vence na checagem")
