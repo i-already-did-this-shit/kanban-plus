@@ -483,23 +483,39 @@ def board_db(slug: str) -> Path:
     return boards_root() / slug / "kanban.db"
 
 
-def rules_path(crew: dict[str, Any]) -> Optional[Path]:
-    """The crew's rules file, or None. Absolute only.
+def crew_home(name: str) -> Path:
+    """Where a crew keeps its own files: ``<data home>/kanban/crews/<slug>/``.
+
+    A crew's contract belongs to the crew, not to the project it happens to work on: the same
+    crew works several projects, and rules living in one project's repo disappear — or worse,
+    get rewritten — the day that project is archived or its branch moves.
+    """
+    return data_home() / "kanban" / "crews" / name
+
+
+def default_rules_path(name: str) -> Path:
+    """The rules file a crew gets without configuring anything."""
+    return crew_home(name) / "rules.json"
+
+
+def rules_path(name: str, crew: dict[str, Any]) -> Optional[Path]:
+    """The crew's rules file, or None. Explicit path must be absolute; the default needs not.
 
     A relative path resolves against the caller's cwd — a worker in a worktree would read a
     different file, or none, and the rule would disappear without a word. A rules file that
     silently stops applying is worse than no rule at all.
     """
     raw = str(crew.get("rules_file") or "").strip()
-    if not raw:
-        return None
-    path = Path(raw).expanduser()
-    return path if path.is_absolute() else None
+    if raw:
+        path = Path(raw).expanduser()
+        return path if path.is_absolute() else None
+    default = default_rules_path(name)
+    return default if default.exists() else None
 
 
-def load_rules(crew: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+def load_rules(name: str, crew: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """The crew's rules and the errors that prevented them from loading. Read on every call."""
-    path = rules_path(crew)
+    path = rules_path(name, crew)
     if path is None:
         return [], []
     try:
@@ -676,7 +692,25 @@ def _assert_failures(spec: dict[str, Any], card: dict[str, Any], board: str) -> 
     return [f"unsupported assert {spec!r} — the plugin cannot evaluate it"]
 
 
-def run_external(spec: dict[str, Any], card: dict[str, Any], board: str) -> list[str]:
+EXTERNAL_CWD = ("crew_home", "board_workdir")
+
+
+def external_workdir(spec: dict[str, Any], board: str, name: str) -> Optional[Path]:
+    """Where an external check runs: the crew's own home by default, the board's dir on request.
+
+    The crew's script lives next to its rules, so that is where a relative ``cmd`` has to
+    resolve. ``board_workdir`` exists for a lint that inspects the checkout itself.
+    """
+    choice = str(spec.get("cwd") or "crew_home")
+    if choice == "crew_home":
+        home = crew_home(name)
+        return home if home.is_dir() else None
+    directory = str(board_meta(board).get("default_workdir") or "")
+    return Path(directory) if directory and Path(directory).is_dir() else None
+
+
+def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
+                 name: str = "") -> list[str]:
     """Run the crew's own check. Non-zero, timeout or launch error all refuse."""
     cmd = str(spec.get("cmd") or "").strip()
     if not cmd:
@@ -685,11 +719,11 @@ def run_external(spec: dict[str, Any], card: dict[str, Any], board: str) -> list
         timeout = float(spec.get("timeout_seconds") or 5)
     except (TypeError, ValueError):
         timeout = 5.0
-    workdir = str(board_meta(board).get("default_workdir") or data_home())
+    workdir = external_workdir(spec, board, name)
     try:
         result = subprocess.run(shlex.split(cmd), input=json.dumps(card, ensure_ascii=False),
                                 capture_output=True, text=True, timeout=timeout,
-                                cwd=workdir if Path(workdir).is_dir() else None,
+                                cwd=str(workdir) if workdir else None,
                                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                                      "HOME": str(data_home())})
     except (OSError, subprocess.SubprocessError) as exc:
@@ -724,7 +758,7 @@ def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
     All at once on purpose: one refusal per attempt turns a seven-line header into seven round
     trips. The point of the mechanism is that the agent reads a list instead of remembering.
     """
-    rules, errors = load_rules(crew)
+    rules, errors = load_rules(crew_name, crew)
     failures: list[dict[str, Any]] = []
     for error in errors:
         failures.append({"id": "(rules file)", "because": error, "fix": "fix the rules file",
@@ -738,7 +772,7 @@ def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
                 problems += _assert_failures(spec, card, board)
         external = rule.get("external")
         if isinstance(external, dict):
-            problems += run_external(external, card_contract(card), board)
+            problems += run_external(external, card_contract(card), board, crew_name)
         if problems:
             failures.append({"id": str(rule.get("id") or "(no id)"),
                              "because": str(rule.get("because") or ""),
@@ -764,11 +798,11 @@ def format_failures(failures: list[dict[str, Any]], board: str) -> str:
 
 def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
     """Validate the rules file itself, before it starts refusing real cards."""
-    path = rules_path(crew)
+    path = rules_path(crew_name, crew)
     if path is None:
         return [] if not crew.get("rules_file") else [
             f"rules_file {crew.get('rules_file')!r} is not an absolute path"]
-    rules, errors = load_rules(crew)
+    rules, errors = load_rules(crew_name, crew)
     problems = list(errors)
     seen: set[str] = set()
     declares_kind = False
@@ -781,11 +815,12 @@ def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
         elif rid in seen:
             problems.append(f"duplicate rule id '{rid}'")
         seen.add(rid)
-        scope = rule.get("scope") if isinstance(rule.get("scope"), dict) else {}
+        scope_raw, when_raw = rule.get("scope"), rule.get("when")
+        scope = scope_raw if isinstance(scope_raw, dict) else {}
         for field in ("creator", "assignee"):
             if scope.get(field) and str(scope[field]) not in members:
                 problems.append(f"rule '{rid}': {field} '{scope[field]}' is not a member")
-        when = rule.get("when") if isinstance(rule.get("when"), dict) else {}
+        when = when_raw if isinstance(when_raw, dict) else {}
         if when.get("kind"):
             uses_kind_scope.append(rid)
         for spec in (rule.get("assert") or []):
@@ -800,6 +835,19 @@ def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
                 problems.append(f"rule '{rid}': external has no cmd")
             elif "timeout_seconds" not in external:
                 problems.append(f"rule '{rid}': external has no timeout_seconds")
+            elif str(external.get("cwd") or "crew_home") not in EXTERNAL_CWD:
+                problems.append(f"rule '{rid}': cwd {external.get('cwd')!r} is not one of "
+                                f"{', '.join(EXTERNAL_CWD)}")
+            else:
+                workdir = external_workdir(external, str((crew.get("boards") or [""])[0]),
+                                           crew_name)
+                if workdir is None:
+                    problems.append(f"rule '{rid}': cwd "
+                                    f"{external.get('cwd') or 'crew_home'!r} does not exist")
+                elif not str(external.get("cmd")).startswith("/") \
+                        and not (workdir / str(external.get("cmd")).split()[0]).exists():
+                    problems.append(f"rule '{rid}': '{str(external.get('cmd')).split()[0]}' "
+                                    f"does not exist in {workdir}")
     if uses_kind_scope and not declares_kind:
         # The hole the orchestrator named: `when: {kind: x}` only protects the cards that declare
         # their kind, and forgetting the declaration is exactly the failure it is there to catch.
@@ -812,12 +860,14 @@ def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
 
 def describe_rules(crew_name: str, crew: dict[str, Any]) -> str:
     """`/crew rules <crew>` — what is loaded, in evaluation order."""
-    path = rules_path(crew)
+    path = rules_path(crew_name, crew)
     if path is None:
-        return (f"crew '{crew_name}': no rules_file" if not crew.get("rules_file")
-                else f"crew '{crew_name}': rules_file '{crew['rules_file']}' is not absolute "
-                     f"(refused: a relative path resolves against the caller's cwd)")
-    rules, errors = load_rules(crew)
+        if crew.get("rules_file"):
+            return (f"crew '{crew_name}': rules_file '{crew['rules_file']}' is not absolute "
+                    f"(refused: a relative path resolves against the caller's cwd)")
+        return (f"crew '{crew_name}': no rules yet. Put them at {default_rules_path(crew_name)} "
+                f"— the crew's own home, next to its lint.")
+    rules, errors = load_rules(crew_name, crew)
     out = [f"crew '{crew_name}' rules: {path}" + ("" if rules else "  (empty)")]
     for error in errors:
         out.append(f"  ERROR: {error}")

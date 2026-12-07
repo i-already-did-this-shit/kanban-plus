@@ -825,6 +825,63 @@ class RulesTest(unittest.TestCase):
             crew.subprocess.run = real
         self.assertEqual(seen["card"]["kind"], "phase")
 
+    # --- the crew's home: rules and lint live in the store, not in the project
+
+    def _home_rules(self, rules, lint_body=None):
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": rules}), encoding="utf-8")
+        if lint_body is not None:
+            script = home / "lint.sh"
+            script.write_text(lint_body, encoding="utf-8")
+            script.chmod(0o755)
+        return home
+
+    def test_rules_at_the_crew_home_need_no_configuration(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"]}})
+        self._home_rules([self._rule()])
+        with self.assertRaises(PermissionError) as ctx:
+            self._create(max_runtime_seconds=0)
+        self.assertIn("rule 'runtime-required'", str(ctx.exception))
+
+    def test_describe_points_at_the_crew_home_when_there_are_no_rules(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        out = crew.handle_command("rules pay")
+        self.assertIn(str(crew.default_rules_path("pay")), out)
+
+    def test_external_runs_from_the_crew_home_by_default(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"]}})
+        self._home_rules(
+            [{"id": "card-lint", "scope": {"crew": "pay"},
+              "external": {"cmd": "./lint.sh", "timeout_seconds": 3},
+              "because": "a crew lint", "fix": "run it locally"}],
+            lint_body="#!/bin/sh\necho 'premissa sem bloco de codigo'\nexit 1\n")
+        with self.assertRaises(PermissionError) as ctx:
+            self._create(max_runtime_seconds=7200)
+        msg = str(ctx.exception)
+        self.assertIn("rule 'card-lint'", msg)
+        self.assertIn("premissa sem bloco de codigo", msg)
+
+    def test_external_that_exits_zero_lets_the_card_through(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"]}})
+        self._home_rules(
+            [{"id": "card-lint", "scope": {"crew": "pay"},
+              "external": {"cmd": "./lint.sh", "timeout_seconds": 3},
+              "because": "a crew lint", "fix": "run it locally"}],
+            lint_body="#!/bin/sh\nexit 0\n")
+        self._create(max_runtime_seconds=7200)
+
+    def test_check_flags_an_external_script_that_is_not_there(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": [
+            {"id": "lint", "scope": {"crew": "pay"},
+             "external": {"cmd": "./missing.sh", "timeout_seconds": 3},
+             "because": "x", "fix": "y"}]}), encoding="utf-8")
+        problems = crew.check_rules_file("pay", crew.load()["pay"])
+        self.assertTrue(any("does not exist" in p for p in problems), problems)
+
     # --- validating the file itself
 
     def test_check_flags_the_kind_hole(self):
