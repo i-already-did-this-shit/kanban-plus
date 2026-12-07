@@ -786,6 +786,45 @@ class RulesTest(unittest.TestCase):
         self.rules.write_text(json.dumps({"rules": []}), encoding="utf-8")
         self._create(max_runtime_seconds=0)
 
+    # --- the contract an external check reads
+
+    def test_contract_has_the_same_keys_from_both_seams(self):
+        from_args = crew.card_contract({"body": "kind=phase", "assignee": "exec",
+                                        "skills": ["a", "b"]})
+        self.assertEqual(set(from_args), set(crew.CARD_FIELDS))
+        self.assertEqual(from_args["skills"], ["a", "b"])
+        self.assertEqual(from_args["workspace_path"], None)
+        from_row = crew.card_contract({"id": "t_1", "body": "kind=phase", "assignee": "exec",
+                                       "skills": None, "max_runtime_seconds": None})
+        self.assertEqual(set(from_row), set(crew.CARD_FIELDS))
+        self.assertEqual(from_row["skills"], [])
+
+    def test_skills_text_from_the_database_becomes_a_list(self):
+        self.assertEqual(crew.card_contract({"skills": '["x", "y"]'})["skills"], ["x", "y"])
+        self.assertEqual(crew.card_contract({"skills": "x,y"})["skills"], ["x", "y"])
+
+    def test_external_receives_the_contract(self):
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["card"] = json.loads(kw["input"])
+
+            class _Done:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return _Done()
+
+        real = crew.subprocess.run
+        crew.subprocess.run = fake_run
+        try:
+            crew.run_external({"cmd": "true", "timeout_seconds": 2},
+                              crew.card_contract({"body": "kind=phase", "assignee": "exec"}),
+                              "default")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(seen["card"]["kind"], "phase")
+
     # --- validating the file itself
 
     def test_check_flags_the_kind_hole(self):

@@ -521,10 +521,12 @@ def card_kind(body: str) -> str:
     return ""
 
 
-def card_view(args: Optional[dict] = None, row: Optional[dict] = None) -> dict[str, Any]:
+def card_view(args: Optional[dict] = None, row: Optional[dict] = None,
+              board: str = "") -> dict[str, Any]:
     """One dict of card facts, from tool args (create) or from a kanban.db row (claim)."""
     if row is not None:
         card = dict(row)
+        card["board"] = board
         card["kind"] = card_kind(str(card.get("body") or ""))
         return card
     args = dict(args or {})
@@ -540,6 +542,36 @@ def card_view(args: Optional[dict] = None, row: Optional[dict] = None) -> dict[s
         card["workspace_path"] = card.get("workspace_path") or path
     card["kind"] = card_kind(str(card.get("body") or ""))
     return card
+
+
+CARD_FIELDS = ("id", "board", "title", "body", "assignee", "created_by", "status",
+               "workspace_kind", "workspace_path", "branch_name", "skills",
+               "max_runtime_seconds", "kind")
+
+
+def card_contract(card: dict[str, Any]) -> dict[str, Any]:
+    """The exact dict handed to an ``external`` check: same keys from both seams.
+
+    A crew writing its own lint has to be able to read the card without guessing field names,
+    and the two seams see different things — the tool passes the create args, the claim reads a
+    database row. Both are normalized here, and an absent value is ``null`` rather than missing,
+    so the script tests one thing instead of two.
+    """
+    out: dict[str, Any] = {name: card.get(name) for name in CARD_FIELDS}
+    out["kind"] = str(card.get("kind") or card_kind(str(card.get("body") or "")))
+    skills = out.get("skills")
+    if isinstance(skills, str):
+        try:
+            parsed = json.loads(skills)
+        except ValueError:
+            parsed = [s.strip() for s in skills.split(",") if s.strip()]
+        skills = parsed
+    if skills is None:
+        skills = []
+    elif not isinstance(skills, list):
+        skills = [skills]
+    out["skills"] = [str(s) for s in skills]
+    return out
 
 
 def rule_matches(rule: dict[str, Any], card: dict[str, Any], crew_name: str) -> bool:
@@ -706,7 +738,7 @@ def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
                 problems += _assert_failures(spec, card, board)
         external = rule.get("external")
         if isinstance(external, dict):
-            problems += run_external(external, card, board)
+            problems += run_external(external, card_contract(card), board)
         if problems:
             failures.append({"id": str(rule.get("id") or "(no id)"),
                              "because": str(rule.get("because") or ""),
@@ -957,8 +989,8 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
             # The card arrived as the crew allows; the crew's own rules get the last word, and
             # here they are evaluated against what the card ACTUALLY carries in the database,
             # because this hook is handed only the id.
-            failures = evaluate_rules(crew_name, crew, card_view(row=task_row(board, task_id)),
-                                      board)
+            failures = evaluate_rules(crew_name, crew,
+                                      card_view(row=task_row(board, task_id), board=board), board)
             if failures:
                 _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
                              "--kind", "needs_input", format_failures(failures, board)],
