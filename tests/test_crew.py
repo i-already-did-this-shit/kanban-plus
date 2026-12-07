@@ -61,9 +61,12 @@ class CrewTest(unittest.TestCase):
         self.assertIn("is not a member of it", str(ctx.exception))
         self.assertIn("reviewer", str(ctx.exception))  # names who IS allowed
 
-    def test_board_without_a_crew_is_free(self):
+    def test_board_without_a_crew_may_not_take_work(self):
         self._crew(boards=("default",))
-        crew.guard_tool_call("kanban_create", {"assignee": "outsider", "board": "matt"})
+        with self.assertRaises(PermissionError) as ctx:
+            crew.guard_tool_call("kanban_create", {"assignee": "jimmy", "board": "matt"})
+        self.assertIn("belongs to no crew", str(ctx.exception))
+        self.assertIn("/crew boards", str(ctx.exception))  # names the fix
 
     def test_unassigned_card_passes(self):
         self._crew()
@@ -196,7 +199,24 @@ class BoardsTest(unittest.TestCase):
         self.assertIn("shares its workdir", str(ctx.exception))
 
     def test_assignment_fine_on_a_board_with_its_own_directory(self):
+        crew.save({"pay": {"profiles": ["jimmy"], "boards": ["gamma"]}})
         crew.guard_tool_call("kanban_create", {"board": "gamma", "assignee": "jimmy"})
+
+    def test_claim_on_a_crewless_board_is_blocked(self):
+        calls = []
+
+        class _Done:
+            returncode = 0
+            stderr = ""
+
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), _Done())[1]
+        try:
+            crew.block_violating_claim(task_id="t_9", assignee="jimmy", board="gamma")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(len(calls), 1)
+        self.assertIn("belongs to no crew", " ".join(calls[0]))
 
     def test_crew_boards_refuses_shared_workdir(self):
         crew.handle_command("new pay")
