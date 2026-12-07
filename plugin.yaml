@@ -1,7 +1,7 @@
 name: kanban-plus
 version: 0.1.0
-description: "Crews for the native kanban: a named set of profiles plus the boards it owns, enforced mechanically. Assigning a card on a crew board to a profile outside the crew fails the call; a violating card is blocked before any work happens."
-author: "jimmy"
+description: "Crews for the native kanban: a named set of profiles plus the boards it owns, enforced mechanically. Assigning a card on a crew board to a profile outside the crew, or to a member that does not execute cards, fails the call; a violating card is blocked before any work happens."
+author: "local"
 kind: standalone
 provides_hooks:
   - pre_tool_call

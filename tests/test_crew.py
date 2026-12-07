@@ -28,7 +28,7 @@ class CrewTest(unittest.TestCase):
         os.environ.pop("HERMES_CREW_FILE", None)
         self.tmp.cleanup()
 
-    def _crew(self, name="payments", profiles=("jimmy", "reviewer"), boards=("default",)):
+    def _crew(self, name="payments", profiles=("worker", "reviewer"), boards=("default",)):
         crew.save({name: {"profiles": list(profiles), "boards": list(boards)}})
         return name
 
@@ -53,7 +53,7 @@ class CrewTest(unittest.TestCase):
 
     def test_inside_the_crew_passes(self):
         self._crew()
-        crew.guard_tool_call("kanban_create", {"assignee": "jimmy", "board": "default"})
+        crew.guard_tool_call("kanban_create", {"assignee": "worker", "board": "default"})
 
     def test_outside_the_crew_is_refused(self):
         self._crew()
@@ -62,10 +62,74 @@ class CrewTest(unittest.TestCase):
         self.assertIn("is not a member of it", str(ctx.exception))
         self.assertIn("reviewer", str(ctx.exception))  # names who IS allowed
 
+    # --- who executes: a member that only addresses work is not a worker
+
+    def test_member_that_does_not_execute_is_refused(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"],
+                           "workers": ["exec"]}})
+        with self.assertRaises(PermissionError) as ctx:
+            crew.guard_tool_call("kanban_create", {"board": "default", "assignee": "lead"})
+        msg = str(ctx.exception)
+        self.assertIn("is a member but does not execute", msg)
+        self.assertIn("Who executes in 'pay': exec", msg)
+
+    def test_worker_passes_even_when_the_crew_lists_workers(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"],
+                           "workers": ["exec"]}})
+        crew.guard_tool_call("kanban_create", {"board": "default", "assignee": "exec"})
+
+    def test_absent_workers_means_every_member_executes(self):
+        """Back-compat: a crew that never names workers behaves exactly as before."""
+        self._crew()
+        crew.guard_tool_call("kanban_create", {"board": "default", "assignee": "reviewer"})
+
+    def test_claim_blocks_a_card_addressed_to_a_non_worker(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"],
+                           "workers": ["exec"]}})
+        calls = []
+
+        class _Done:
+            returncode = 0
+            stderr = ""
+
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), _Done())[1]
+        try:
+            crew.block_violating_claim(task_id="t_1", assignee="lead", board="default")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(len(calls), 1)
+        self.assertIn("does not execute", " ".join(calls[0]))
+
+    def test_claim_lets_a_worker_through(self):
+        crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"],
+                           "workers": ["exec"]}})
+        calls = []
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: calls.append(cmd)
+        try:
+            crew.block_violating_claim(task_id="t_1", assignee="exec", board="default")
+        finally:
+            crew.subprocess.run = real
+        self.assertEqual(calls, [])
+
+    def test_command_sets_lists_and_clears_workers(self):
+        self._crew()
+        self.assertIn("workers = ['worker']", crew.handle_command("workers payments worker"))
+        self.assertIn("workers=[worker]", crew.handle_command("list"))
+        self.assertIn("every member executes", crew.handle_command("workers payments -"))
+        self.assertNotIn("workers", crew.load()["payments"])
+
+    def test_command_refuses_a_worker_who_is_not_a_member(self):
+        self._crew()
+        out = crew.handle_command("workers payments ghost")
+        self.assertIn("not members of 'payments': ghost", out)
+        self.assertNotIn("workers", crew.load()["payments"])
+
     def test_board_without_a_crew_may_not_take_work(self):
         self._crew(boards=("default",))
         with self.assertRaises(PermissionError) as ctx:
-            crew.guard_tool_call("kanban_create", {"assignee": "jimmy", "board": "matt"})
+            crew.guard_tool_call("kanban_create", {"assignee": "worker", "board": "matt"})
         self.assertIn("belongs to no crew", str(ctx.exception))
         self.assertIn("/crew boards", str(ctx.exception))  # names the fix
 
@@ -81,13 +145,13 @@ class CrewTest(unittest.TestCase):
         """No board and no card context: the call dies instead of landing on a default."""
         self._crew()
         with self.assertRaises(PermissionError) as ctx:
-            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
+            crew.guard_tool_call("kanban_create", {"assignee": "worker"})
         self.assertIn("board is required", str(ctx.exception))
 
     def test_missing_board_lists_boards_by_crew(self):
         self._crew(boards=("default",))
         with self.assertRaises(PermissionError) as ctx:
-            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
+            crew.guard_tool_call("kanban_create", {"assignee": "worker"})
         self.assertIn("payments: default", str(ctx.exception))
 
     def test_env_board_is_a_real_context_not_a_default(self):
@@ -96,11 +160,11 @@ class CrewTest(unittest.TestCase):
         try:
             # A chat session's "current board" alone must NOT satisfy the requirement.
             with self.assertRaises(PermissionError) as ctx:
-                crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
+                crew.guard_tool_call("kanban_create", {"assignee": "worker"})
             self.assertIn("board is required", str(ctx.exception))
             # A worker acting on its own card carries BOTH variables, and that is a real context.
             os.environ["HERMES_KANBAN_TASK"] = "t_1"
-            crew.guard_tool_call("kanban_create", {"assignee": "jimmy"})
+            crew.guard_tool_call("kanban_create", {"assignee": "worker"})
             with self.assertRaises(PermissionError):
                 crew.guard_tool_call("kanban_create", {"assignee": "outsider"})
         finally:
@@ -138,7 +202,7 @@ class CrewTest(unittest.TestCase):
         real = crew.subprocess.run
         crew.subprocess.run = lambda *a, **k: calls.append(a)
         try:
-            crew.block_violating_claim(task_id="t_2", profile_name="jimmy", board="default")
+            crew.block_violating_claim(task_id="t_2", profile_name="worker", board="default")
         finally:
             crew.subprocess.run = real
         self.assertEqual(calls, [])
@@ -148,9 +212,9 @@ class CrewTest(unittest.TestCase):
     def test_command_lifecycle(self):
         self.assertIn("no crews yet", crew.handle_command("list"))
         self.assertIn("created", crew.handle_command("new payments"))
-        self.assertIn("profiles = ['jimmy']", crew.handle_command("profiles payments jimmy"))
+        self.assertIn("profiles = ['worker']", crew.handle_command("profiles payments worker"))
         self.assertIn("boards = ['default']", crew.handle_command("boards payments default"))
-        self.assertIn("jimmy", crew.handle_command("list"))
+        self.assertIn("worker", crew.handle_command("list"))
         self.assertIn("removed", crew.handle_command("rm payments"))
         self.assertEqual(crew.load(), {})
 
@@ -192,10 +256,10 @@ class BoardsTest(unittest.TestCase):
         self.assertIn("alpha", crew.all_boards())
 
     def test_describe_board_answers_crew_and_crewmates(self):
-        crew.save({"pay": {"profiles": ["jimmy", "reviewer"], "boards": ["gamma"]}})
+        crew.save({"pay": {"profiles": ["worker", "reviewer"], "boards": ["gamma"]}})
         out = crew.describe_board("gamma", crew.load())
         self.assertIn("pay | crewmates", out)
-        self.assertIn("crewmates: jimmy, reviewer", out)
+        self.assertIn("crewmates: worker, reviewer", out)
         self.assertIn("/work/rep", out)
 
     def test_describe_board_flags_shared_workdir(self):
@@ -204,12 +268,12 @@ class BoardsTest(unittest.TestCase):
 
     def test_assignment_refused_when_two_boards_share_a_directory(self):
         with self.assertRaises(PermissionError) as ctx:
-            crew.guard_tool_call("kanban_create", {"board": "alpha", "assignee": "jimmy"})
+            crew.guard_tool_call("kanban_create", {"board": "alpha", "assignee": "worker"})
         self.assertIn("shares its workdir", str(ctx.exception))
 
     def test_assignment_fine_on_a_board_with_its_own_directory(self):
-        crew.save({"pay": {"profiles": ["jimmy"], "boards": ["gamma"]}})
-        crew.guard_tool_call("kanban_create", {"board": "gamma", "assignee": "jimmy"})
+        crew.save({"pay": {"profiles": ["worker"], "boards": ["gamma"]}})
+        crew.guard_tool_call("kanban_create", {"board": "gamma", "assignee": "worker"})
 
     def test_claim_on_a_crewless_board_is_blocked(self):
         calls = []
@@ -221,7 +285,7 @@ class BoardsTest(unittest.TestCase):
         real = crew.subprocess.run
         crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), _Done())[1]
         try:
-            crew.block_violating_claim(task_id="t_9", assignee="jimmy", board="gamma")
+            crew.block_violating_claim(task_id="t_9", assignee="worker", board="gamma")
         finally:
             crew.subprocess.run = real
         self.assertEqual(len(calls), 1)

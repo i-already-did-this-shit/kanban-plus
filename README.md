@@ -42,10 +42,10 @@ guard, the dispatcher's for the claim block, the worker's for the return card.
 /crew board <slug>                  who works on this board
 /crew find <text>                   search boards, answered in slugs
 /crew new payments
-/crew profiles payments jimmy,reviewer
+/crew profiles payments planner,worker
 /crew boards payments default,matt
-/crew can payments jimmy reviewer   # jimmy may call reviewer, in this crew only
-/crew can payments jimmy -          # clear the edge
+/crew can payments planner worker   # planner may call worker, in this crew only
+/crew can payments planner -        # clear the edge
 /crew return payments card reviewer # a finished card files a return card for reviewer
 /crew return payments off
 /crew rm payments

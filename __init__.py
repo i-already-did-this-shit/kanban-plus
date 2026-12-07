@@ -309,6 +309,20 @@ def caller_profile(session_id: str = "", **_: Any) -> str:
 # ---------------------------------------------------------------- crew rules
 
 
+def crew_workers(crew: dict[str, Any]) -> list[str]:
+    """Who in this crew may EXECUTE a card.
+
+    Absent ``workers`` keeps the default: every member executes. Present, it is the strict list,
+    so a member that only addresses work — the lead that reads notifications and delegates — can
+    be routed to by nobody. That knowledge then lives in the crew instead of in the lead's SOUL,
+    which is the whole point: an agent must be stopped mechanically, not by having read the rules.
+    """
+    workers = crew.get("workers")
+    if isinstance(workers, list) and workers:
+        return [str(w) for w in workers]
+    return [str(p) for p in (crew.get("profiles") or [])]
+
+
 def can_call(crew: dict[str, Any], caller: str, callee: str) -> bool:
     """May ``caller`` route work to ``callee`` inside this crew?
 
@@ -544,6 +558,15 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
         raise _refusal(crew_name, board, crew,
                        f"profile '{assignee}' is not a member of it.",
                        f"assign a member, or add '{assignee}' to crew '{crew_name}'.")
+    workers = crew_workers(crew)
+    if assignee not in workers:
+        raise PermissionError(
+            f"crew '{crew_name}' owns board '{board}': profile '{assignee}' is a member but does "
+            f"not execute cards.\n"
+            f"Who executes in '{crew_name}': {', '.join(workers)}\n"
+            f"Fix: assign to one of those, or make '{assignee}' execute with "
+            f"`/crew workers {crew_name} <the full list, including it>`."
+        )
 
     # "Who may call whom" is a rule OF THE CREW, not of the profile: the same profile can be a
     # lead in one crew and a leaf in another.
@@ -589,6 +612,15 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     # made the first live run block for the wrong reason (it named `default`, not the assignee).
     who = assignee or profile_name
     if who and who in (crew.get("profiles") or []):
+        if who in crew_workers(crew):
+            return
+        workers = crew_workers(crew)
+        _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
+                     "--kind", "needs_input",
+                     f"crew '{crew_name}': profile '{who}' is a member but does not execute "
+                     f"cards. Who executes: {', '.join(workers)}. Assign to one of those and "
+                     f"reclaim the card."],
+                    f"block of {task_id} on board {board} (not a worker)")
         return
     reason = _refusal(crew_name, board, crew,
                       f"profile '{who or '(unknown)'}' is not a member of it.",
@@ -649,6 +681,7 @@ USAGE = (
     "  /crew profiles <name> <p1,p2,...>\n"
     "  /crew boards <name> <b1,b2,...>\n"
     "  /crew can <name> <caller> <callee,callee> | - to clear\n"
+    "  /crew workers <name> <p1,p2,...> | - to let every member execute\n"
     "  /crew return <name> card <profile> | off\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew rm <name>"
@@ -729,6 +762,25 @@ def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -
     return f"crew '{name}': boards = {items}{note}"
 
 
+def _cmd_workers(crews: dict[str, dict[str, Any]], name: str, values: str) -> str:
+    """`/crew workers <crew> <p1,p2,...> | -` — who in the crew may execute a card."""
+    if name not in crews:
+        return f"crew '{name}' does not exist"
+    crew = crews[name]
+    if values.strip() in {"-", "all", "everyone"}:
+        crew.pop("workers", None)
+        save(crews)
+        return f"crew '{name}': every member executes cards"
+    items = [v.strip() for v in values.split(",") if v.strip()]
+    outsiders = [p for p in items if p not in (crew.get("profiles") or [])]
+    if outsiders:
+        return (f"REFUSED — not members of '{name}': {', '.join(outsiders)}\n"
+                f"Members: {', '.join(crew.get('profiles') or []) or '(none)'}")
+    crew["workers"] = items
+    save(crews)
+    return f"crew '{name}': workers = {items}"
+
+
 def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
     """The ``/crew`` slash command. Mutations write the store; the hooks re-read it."""
     text = (command or "").strip()
@@ -748,7 +800,10 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
             state = (f"  WARNING: without kanban-plus: {', '.join(missing)}" if missing
                      else "  ok: full coverage")
             out.append(f"{name}: profiles=[{', '.join(crew.get('profiles') or []) or '-'}] "
-                       f"boards=[{', '.join(crew.get('boards') or []) or '-'}]\n{state}")
+                       f"boards=[{', '.join(crew.get('boards') or []) or '-'}]"
+                       + (f" workers=[{', '.join(crew.get('workers') or [])}]"
+                          if crew.get("workers") else "")
+                       + f"\n{state}")
         return "\n".join(out)
     if parts[0] in {"board", "who"}:
         return describe_board(parts[1], crews) if len(parts) > 1 else "usage: /crew board <slug>"
@@ -758,6 +813,10 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_can(crews, parts)
     if parts[0] == "return":
         return _cmd_return(crews, parts)
+    if parts[0] == "workers":
+        if len(parts) < 3:
+            return "usage: /crew workers <crew> <p1,p2,...> | -"
+        return _cmd_workers(crews, parts[1], parts[2])
     if parts[0] == "doctor":
         return doctor()
 
