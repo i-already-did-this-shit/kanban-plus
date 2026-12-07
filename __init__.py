@@ -981,65 +981,12 @@ def _run_kanban(argv: list[str], what: str) -> None:
 # ---------------------------------------------------------------- enforcement
 
 
-RULE_WRITE_TOOLS = ("write_file", "edit_file", "create_file")
-
-
-def guard_rules_write(tool_name: str, args: dict) -> None:
-    """Refuse a write that would leave a crew's rules file invalid — at the moment it is written.
-
-    `/crew rules check` only helps whoever remembers to run it, and the next card to be refused
-    is a late, confusing signal. The content is in the call, so it can be validated before it
-    lands, and the refusal is the same list the check would print.
-    """
-    if tool_name not in RULE_WRITE_TOOLS:
-        return
-    raw = args.get("path") or args.get("file_path") or ""
-    if not isinstance(raw, str) or not raw.strip():
-        return
-    target = Path(raw).expanduser()
-    content = args.get("content")
-    if not isinstance(content, str):
-        return
-    try:
-        resolved = target.resolve()
-    except OSError:
-        return
-    for name, crew in load().items():
-        rules_file = default_rules_path(name)
-        if resolved != rules_file.resolve():
-            continue
-        try:
-            data = json.loads(content)
-        except ValueError as exc:
-            raise PermissionError(
-                f"rules file for crew '{name}' is not valid JSON: {exc}\n"
-                f"Fix it and write again — the file was NOT changed."
-            ) from None
-        rules = data.get("rules") if isinstance(data, dict) else None
-        if not isinstance(rules, list):
-            raise PermissionError(
-                f"rules file for crew '{name}' needs an object with a 'rules' list. "
-                f"The file was NOT changed."
-            )
-        problems = check_rules_file_content(name, crew, [r for r in rules if isinstance(r, dict)])
-        if problems:
-            raise PermissionError(
-                f"refused: this would leave crew '{name}' with an invalid rules file "
-                f"({len(problems)} problem(s)) and the file was NOT changed:\n"
-                + "\n".join(f"  - {p}" for p in problems)
-            )
-        return
-
-
 def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> None:
     """Refuse an assignment that names no board, an outsider, or a profile the caller may not call.
 
     Raises ``PermissionError``: ``pre_tool_call`` is fail-closed, so raising IS the block.
     """
-    if not isinstance(args, dict):
-        return
-    guard_rules_write(tool_name, args)
-    if tool_name not in ASSIGN_TOOLS:
+    if tool_name not in ASSIGN_TOOLS or not isinstance(args, dict):
         return
     crews = load()
 
