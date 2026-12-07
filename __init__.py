@@ -28,6 +28,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -422,6 +424,10 @@ def doctor() -> str:
             lines.append(f"  {name:20s} {len(crew.get('profiles') or [])} members, "
                          f"{len(missing)} without the plugin"
                          + (f": {', '.join(missing)}" if missing else ""))
+            if crew.get("rules_file"):
+                problems = check_rules_file(name, crew)
+                lines.append(f"  {'':20s} rules: " + (str(len(problems)) + " problem(s)"
+                                                      if problems else "ok"))
 
     broken = [s for s in verdicts if not s["verdict"].startswith(("ok", "not installed"))]
     issues = len(broken) + sum(len(coverage(c)) for c in crews.values())
@@ -465,6 +471,334 @@ def plugin_enabled(profile: str) -> bool:
 def coverage(crew: dict[str, Any]) -> list[str]:
     """Crewmates without the plugin — each one is a hole in one of the three rules."""
     return [p for p in (crew.get("profiles") or []) if not plugin_enabled(p)]
+
+
+# ---------------------------------------------------------------- declarative rules
+
+
+def board_db(slug: str) -> Path:
+    """The database that holds one board's tasks."""
+    if slug == DEFAULT_BOARD:
+        return data_home() / "kanban.db"
+    return boards_root() / slug / "kanban.db"
+
+
+def rules_path(crew: dict[str, Any]) -> Optional[Path]:
+    """The crew's rules file, or None. Absolute only.
+
+    A relative path resolves against the caller's cwd — a worker in a worktree would read a
+    different file, or none, and the rule would disappear without a word. A rules file that
+    silently stops applying is worse than no rule at all.
+    """
+    raw = str(crew.get("rules_file") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    return path if path.is_absolute() else None
+
+
+def load_rules(crew: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
+    """The crew's rules and the errors that prevented them from loading. Read on every call."""
+    path = rules_path(crew)
+    if path is None:
+        return [], []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [], [f"{path}: {exc}"]
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, list):
+        return [], [f"{path}: expected an object with a 'rules' list"]
+    return [r for r in rules if isinstance(r, dict)], []
+
+
+def card_kind(body: str) -> str:
+    """The ``kind=<value>`` token in the first non-empty lines of the body, or ''."""
+    for line in (body or "").splitlines()[:5]:
+        for token in line.replace("·", " ").split():
+            if token.startswith("kind="):
+                return token[len("kind="):].strip()
+    return ""
+
+
+def card_view(args: Optional[dict] = None, row: Optional[dict] = None) -> dict[str, Any]:
+    """One dict of card facts, from tool args (create) or from a kanban.db row (claim)."""
+    if row is not None:
+        card = dict(row)
+        card["kind"] = card_kind(str(card.get("body") or ""))
+        return card
+    args = dict(args or {})
+    card = {k: args.get(k) for k in ("board", "title", "body", "assignee", "created_by",
+                                     "workspace_path", "branch_name", "skills",
+                                     "max_runtime_seconds", "workspace_kind")}
+    # The tool takes `workspace` as "dir:<path>" / "worktree:<path>"; split it into the two
+    # fields the asserts talk about so a rule does not have to know the CLI's syntax.
+    workspace = str(args.get("workspace") or "")
+    if ":" in workspace:
+        kind, _, path = workspace.partition(":")
+        card["workspace_kind"] = card.get("workspace_kind") or kind
+        card["workspace_path"] = card.get("workspace_path") or path
+    card["kind"] = card_kind(str(card.get("body") or ""))
+    return card
+
+
+def rule_matches(rule: dict[str, Any], card: dict[str, Any], crew_name: str) -> bool:
+    """Does this rule apply to this card? Scope first, then the card predicate."""
+    scope = rule.get("scope") if isinstance(rule.get("scope"), dict) else {}
+    if scope.get("crew") not in (None, "", crew_name):
+        return False
+    for field in ("creator", "assignee", "board"):
+        wanted = scope.get(field)
+        if wanted in (None, ""):
+            continue
+        value = card.get({"creator": "created_by"}.get(field, field))
+        if str(value or "") != str(wanted):
+            return False
+    when = rule.get("when") if isinstance(rule.get("when"), dict) else {}
+    for field, wanted in when.items():
+        if field == "kind":
+            if card.get("kind") != wanted:
+                return False
+        elif str(card.get(field) or "") != str(wanted):
+            return False
+    return True
+
+
+def count_cards(board: str, assignee: str, statuses: tuple[str, ...]) -> int:
+    """How many cards this assignee holds in these statuses — one read-only query."""
+    db = board_db(board)
+    if not db.exists():
+        return 0
+    marks = ",".join("?" for _ in statuses)
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            row = con.execute(
+                f"select count(*) from tasks where assignee = ? and status in ({marks})",
+                (assignee, *statuses)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return 0
+    return int(row[0]) if row else 0
+
+
+def first_line_block(body: str) -> str:
+    """The first non-empty line of the body — the card header by definition, not by hope."""
+    for line in (body or "").splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _assert_failures(spec: dict[str, Any], card: dict[str, Any], board: str) -> list[str]:
+    """The reasons one assert is not satisfied. Empty list means it holds."""
+    if "arg" in spec:
+        name = str(spec["arg"])
+        value = card.get(name)
+        if spec.get("required") and value in (None, "", [], {}):
+            return [f"{name} is missing or empty"]
+        if value is None and ("gte" in spec or "lte" in spec):
+            bound = spec.get("gte", spec.get("lte"))
+            op = ">=" if "gte" in spec else "<="
+            return [f"{name} is missing (must be {op} {bound})"]
+        if "gte" in spec or "lte" in spec:
+            try:
+                number = float(str(value))
+            except (TypeError, ValueError):
+                return [f"{name} is not a number ({value!r})"]
+            if "gte" in spec and number < float(spec["gte"]):
+                return [f"{name} is {number:g}, must be >= {float(spec['gte']):g}"]
+            if "lte" in spec and number > float(spec["lte"]):
+                return [f"{name} is {number:g}, must be <= {float(spec['lte']):g}"]
+        if "matches" in spec and not re.search(str(spec["matches"]), str(value or "")):
+            return [f"{name} does not match /{spec['matches']}/"]
+        if spec.get("each") == "nonempty":
+            items = value if isinstance(value, list) else ([value] if value else [])
+            if not items or any(not str(i).strip() for i in items):
+                return [f"{name} has an empty entry"]
+        return []
+    if "body" in spec:
+        body = str(card.get("body") or "")
+        mode = str(spec["body"])
+        if mode == "contains" and str(spec.get("text") or "") not in body:
+            return [f"body does not contain {spec.get('text')!r}"]
+        if mode == "regex":
+            where = str(spec.get("where") or "anywhere")
+            target = first_line_block(body) if where == "first-line-block" else body
+            if not re.search(str(spec.get("pattern") or ""), target):
+                where_text = "the first non-empty line" if where == "first-line-block" else "the body"
+                return [f"{where_text} does not match /{spec.get('pattern')}/"]
+        return []
+    if "count" in spec and str(spec["count"]) == "running_by_assignee":
+        assignee = str(card.get("assignee") or "")
+        # running AND ready: a card waiting in the queue already occupies the slot this rule is
+        # about. Counted per board, read-only, best effort — two creates in the same instant can
+        # both see the old number, so this is a coarse brake and the rule's own text should say so.
+        total = count_cards(board, assignee, ("running", "ready"))
+        if "lt" in spec and total >= int(spec["lt"]):
+            return [f"{assignee} already holds {total} card(s) in running/ready (limit < {spec['lt']})"]
+        if "gte" in spec and total < int(spec["gte"]):
+            return [f"{assignee} holds {total} card(s) in running/ready (needs >= {spec['gte']})"]
+        return []
+    return [f"unsupported assert {spec!r} — the plugin cannot evaluate it"]
+
+
+def run_external(spec: dict[str, Any], card: dict[str, Any], board: str) -> list[str]:
+    """Run the crew's own check. Non-zero, timeout or launch error all refuse."""
+    cmd = str(spec.get("cmd") or "").strip()
+    if not cmd:
+        return ["external rule has no cmd"]
+    try:
+        timeout = float(spec.get("timeout_seconds") or 5)
+    except (TypeError, ValueError):
+        timeout = 5.0
+    workdir = str(board_meta(board).get("default_workdir") or data_home())
+    try:
+        result = subprocess.run(shlex.split(cmd), input=json.dumps(card, ensure_ascii=False),
+                                capture_output=True, text=True, timeout=timeout,
+                                cwd=workdir if Path(workdir).is_dir() else None,
+                                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                                     "HOME": str(data_home())})
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [f"external check could not run: {exc}"]
+    if result.returncode != 0:
+        detail = (result.stdout or "").strip() or (result.stderr or "").strip()
+        return [f"external check failed (rc={result.returncode}): {detail[:800]}"]
+    return []
+
+
+def task_row(board: str, task_id: str) -> dict[str, Any]:
+    """One card, read-only, from the board's database — what the claim payload does not carry."""
+    db = board_db(board)
+    if not db.exists():
+        return {}
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            row = con.execute("select * from tasks where id = ?", (task_id,)).fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    return dict(row) if row else {}
+
+
+def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
+                   board: str) -> list[dict[str, Any]]:
+    """Every rule that refuses this card, all of them, in file order.
+
+    All at once on purpose: one refusal per attempt turns a seven-line header into seven round
+    trips. The point of the mechanism is that the agent reads a list instead of remembering.
+    """
+    rules, errors = load_rules(crew)
+    failures: list[dict[str, Any]] = []
+    for error in errors:
+        failures.append({"id": "(rules file)", "because": error, "fix": "fix the rules file",
+                         "problems": [error]})
+    for rule in rules:
+        if not rule_matches(rule, card, crew_name):
+            continue
+        problems: list[str] = []
+        for spec in (rule.get("assert") or []):
+            if isinstance(spec, dict):
+                problems += _assert_failures(spec, card, board)
+        external = rule.get("external")
+        if isinstance(external, dict):
+            problems += run_external(external, card, board)
+        if problems:
+            failures.append({"id": str(rule.get("id") or "(no id)"),
+                             "because": str(rule.get("because") or ""),
+                             "fix": str(rule.get("fix") or ""),
+                             "problems": problems})
+    return failures
+
+
+def format_failures(failures: list[dict[str, Any]], board: str) -> str:
+    """The refusal body: starts with ``rule <id>:``, numbered, every failure at once."""
+    lines = []
+    for index, failure in enumerate(failures):
+        head = f"rule '{failure['id']}': " + (failure.get("because") or "refused")
+        # The first line carries no number: a claim's block reason has to START with `rule <id>:`,
+        # and that is what the person reading the board sees first.
+        lines.append(head if index == 0 else f"{index + 1}. {head}")
+        for problem in failure.get("problems") or []:
+            lines.append(f"   - {problem}")
+        if failure.get("fix"):
+            lines.append(f"   fix: {failure['fix']}")
+    return "\n".join(lines)
+
+
+def check_rules_file(crew_name: str, crew: dict[str, Any]) -> list[str]:
+    """Validate the rules file itself, before it starts refusing real cards."""
+    path = rules_path(crew)
+    if path is None:
+        return [] if not crew.get("rules_file") else [
+            f"rules_file {crew.get('rules_file')!r} is not an absolute path"]
+    rules, errors = load_rules(crew)
+    problems = list(errors)
+    seen: set[str] = set()
+    declares_kind = False
+    uses_kind_scope: list[str] = []
+    members = crew.get("profiles") or []
+    for rule in rules:
+        rid = str(rule.get("id") or "")
+        if not rid:
+            problems.append("a rule has no id")
+        elif rid in seen:
+            problems.append(f"duplicate rule id '{rid}'")
+        seen.add(rid)
+        scope = rule.get("scope") if isinstance(rule.get("scope"), dict) else {}
+        for field in ("creator", "assignee"):
+            if scope.get(field) and str(scope[field]) not in members:
+                problems.append(f"rule '{rid}': {field} '{scope[field]}' is not a member")
+        when = rule.get("when") if isinstance(rule.get("when"), dict) else {}
+        if when.get("kind"):
+            uses_kind_scope.append(rid)
+        for spec in (rule.get("assert") or []):
+            if not isinstance(spec, dict) or not ({"arg", "body", "count"} & set(spec)):
+                problems.append(f"rule '{rid}': unsupported assert {spec!r}")
+            elif "body" in spec and "kind=" in str(spec.get("text") or "") + str(
+                    spec.get("pattern") or ""):
+                declares_kind = True
+        external = rule.get("external")
+        if external is not None:
+            if not isinstance(external, dict) or not str(external.get("cmd") or "").strip():
+                problems.append(f"rule '{rid}': external has no cmd")
+            elif "timeout_seconds" not in external:
+                problems.append(f"rule '{rid}': external has no timeout_seconds")
+    if uses_kind_scope and not declares_kind:
+        # The hole the orchestrator named: `when: {kind: x}` only protects the cards that declare
+        # their kind, and forgetting the declaration is exactly the failure it is there to catch.
+        problems.append(
+            f"rules {', '.join(uses_kind_scope)} are scoped by `when.kind`, but no rule requires "
+            f"the card to declare kind= — a card that omits it escapes them all. Add a rule that "
+            f"asserts the body contains `kind=`.")
+    return problems
+
+
+def describe_rules(crew_name: str, crew: dict[str, Any]) -> str:
+    """`/crew rules <crew>` — what is loaded, in evaluation order."""
+    path = rules_path(crew)
+    if path is None:
+        return (f"crew '{crew_name}': no rules_file" if not crew.get("rules_file")
+                else f"crew '{crew_name}': rules_file '{crew['rules_file']}' is not absolute "
+                     f"(refused: a relative path resolves against the caller's cwd)")
+    rules, errors = load_rules(crew)
+    out = [f"crew '{crew_name}' rules: {path}" + ("" if rules else "  (empty)")]
+    for error in errors:
+        out.append(f"  ERROR: {error}")
+    for index, rule in enumerate(rules, start=1):
+        scope_raw, when_raw = rule.get("scope"), rule.get("when")
+        scope = (", ".join(f"{k}={v}" for k, v in scope_raw.items())
+                 if isinstance(scope_raw, dict) else "crew")
+        when = (", ".join(f"{k}={v}" for k, v in when_raw.items())
+                if isinstance(when_raw, dict) else "")
+        assertives = len(rule.get("assert") or []) + (1 if rule.get("external") else 0)
+        out.append(f"  {index}. {rule.get('id')}: [{scope}]" + (f" when {when}" if when else "")
+                   + f" — {assertives} check(s)")
+    return "\n".join(out)
 
 
 # ---------------------------------------------------------------- enforcement helpers
@@ -571,11 +905,7 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
     # "Who may call whom" is a rule OF THE CREW, not of the profile: the same profile can be a
     # lead in one crew and a leaf in another.
     caller = caller_profile(session_id=str(kw.get("session_id") or ""))
-    if not caller:
-        logger.warning("kanban-plus: caller unknown on board '%s' (crew '%s'); can_call not "
-                       "enforced on this call", board, crew_name)
-        return
-    if not can_call(crew, caller, assignee):
+    if caller and not can_call(crew, caller, assignee):
         edges = crew.get("can_call") or {}
         allowed = ", ".join(edges.get(caller) or []) or "(nobody)"
         raise PermissionError(
@@ -584,6 +914,17 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
             f"Fix: assign to one of those, or add the edge with "
             f"`/crew can {crew_name} {caller} {assignee}`."
         )
+    if not caller:
+        logger.warning("kanban-plus: caller unknown on board '%s' (crew '%s'); can_call not "
+                       "enforced on this call", board, crew_name)
+
+    card = card_view(args)
+    card["created_by"] = caller
+    failures = evaluate_rules(crew_name, crew, card, board)
+    if failures:
+        raise PermissionError(
+            f"refused on board '{board}' — {len(failures)} rule(s):\n"
+            + format_failures(failures, board))
 
 
 def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "",
@@ -613,6 +954,15 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     who = assignee or profile_name
     if who and who in (crew.get("profiles") or []):
         if who in crew_workers(crew):
+            # The card arrived as the crew allows; the crew's own rules get the last word, and
+            # here they are evaluated against what the card ACTUALLY carries in the database,
+            # because this hook is handed only the id.
+            failures = evaluate_rules(crew_name, crew, card_view(row=task_row(board, task_id)),
+                                      board)
+            if failures:
+                _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
+                             "--kind", "needs_input", format_failures(failures, board)],
+                            f"block of {task_id} on board {board} (rules)")
             return
         workers = crew_workers(crew)
         _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
@@ -683,6 +1033,7 @@ USAGE = (
     "  /crew can <name> <caller> <callee,callee> | - to clear\n"
     "  /crew workers <name> <p1,p2,...> | - to let every member execute\n"
     "  /crew return <name> card <profile> | off\n"
+    "  /crew rules <name> [set <abs> | check | test <card.json>]  the crew's own contract\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew rm <name>"
 )
@@ -762,6 +1113,53 @@ def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -
     return f"crew '{name}': boards = {items}{note}"
 
 
+def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
+    """`/crew rules <crew> [set <abs path> | check | test <card.json>]` — the crew's own contract."""
+    if len(parts) < 2:
+        return "usage: /crew rules <crew> [set <abs path> | check | test <card.json>]"
+    name = parts[1]
+    if name not in crews:
+        return f"crew '{name}' does not exist"
+    crew = crews[name]
+    sub = parts[2] if len(parts) > 2 else ""
+    if sub == "set":
+        if len(parts) < 4:
+            return "usage: /crew rules <crew> set <absolute path>"
+        path = Path(parts[3]).expanduser()
+        if not path.is_absolute():
+            return ("REFUSED — the path must be absolute: a relative one resolves against the "
+                    "caller's cwd, so a worker in a worktree would read another file or none.")
+        crew["rules_file"] = str(path)
+        problems = check_rules_file(name, crew)
+        if problems:
+            # Pointing at an invalid file would refuse every card on the crew's boards. Refuse
+            # the pointer instead, and leave the crew exactly as it was.
+            crew.pop("rules_file", None)
+            return (f"REFUSED — not pointing '{name}' at {path}, {len(problems)} problem(s):\n"
+                    + "\n".join(f"  - {p}" for p in problems))
+        save(crews)
+        return f"crew '{name}': rules_file = {path}"
+    if sub in {"check", "validate"}:
+        problems = check_rules_file(name, crew)
+        if not problems:
+            return f"crew '{name}': rules file ok"
+        return (f"crew '{name}': rules file is INVALID — {len(problems)} problem(s):\n"
+                + "\n".join(f"  - {p}" for p in problems))
+    if sub == "test":
+        if len(parts) < 4:
+            return "usage: /crew rules test <crew> <card.json>"
+        try:
+            card = json.loads(Path(parts[3]).expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return f"cannot read {parts[3]}: {exc}"
+        board = str(card.get("board") or next(iter(crew.get("boards") or []), DEFAULT_BOARD))
+        failures = evaluate_rules(name, crew, card_view(args=card), board)
+        if not failures:
+            return f"would be created on board '{board}': no rule refuses it"
+        return f"would be REFUSED on board '{board}':\n" + format_failures(failures, board)
+    return describe_rules(name, crew)
+
+
 def _cmd_workers(crews: dict[str, dict[str, Any]], name: str, values: str) -> str:
     """`/crew workers <crew> <p1,p2,...> | -` — who in the crew may execute a card."""
     if name not in crews:
@@ -813,6 +1211,8 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_can(crews, parts)
     if parts[0] == "return":
         return _cmd_return(crews, parts)
+    if parts[0] == "rules":
+        return _cmd_rules(crews, parts)
     if parts[0] == "workers":
         if len(parts) < 3:
             return "usage: /crew workers <crew> <p1,p2,...> | -"

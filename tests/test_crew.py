@@ -616,5 +616,225 @@ class LocateBoardTest(unittest.TestCase):
         self.assertIsNone(crew.locate_board(""))
 
 
+class RulesTest(unittest.TestCase):
+    """Declarative rules: refused at create, blocked at claim, validated before they bite."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        os.environ["HERMES_CREW_FILE"] = str(self.root / "crews.json")
+        os.environ["HERMES_REAL_HOME"] = str(self.root)
+        os.environ["HERMES_BOARDS_ROOT"] = str(self.root / "kanban" / "boards")
+        self.rules = self.root / "card-rules.json"
+
+    def tearDown(self):
+        for key in ("HERMES_CREW_FILE", "HERMES_REAL_HOME", "HERMES_BOARDS_ROOT"):
+            os.environ.pop(key, None)
+        self.tmp.cleanup()
+
+    def _crew(self, rules=None, workers=None):
+        crew_data = {"profiles": ["lead", "exec"], "boards": ["default"],
+                     "rules_file": str(self.rules)}
+        if workers:
+            crew_data["workers"] = workers
+        if rules is None:
+            crew_data.pop("rules_file")
+        crew.save({"pay": crew_data})
+        if rules is not None:
+            self.rules.write_text(json.dumps({"rules": rules}), encoding="utf-8")
+
+    def _rule(self, **over):
+        rule = {"id": "runtime-required", "scope": {"crew": "pay"},
+                "assert": [{"arg": "max_runtime_seconds", "gte": 600}],
+                "because": "0 kills the worker mid-run", "fix": "set 7200"}
+        rule.update(over)
+        return rule
+
+    def _create(self, **card):
+        base = {"board": "default", "assignee": "exec", "title": "t", "body": "b"}
+        base.update(card)
+        crew.guard_tool_call("kanban_create", base)
+
+    # --- the create seam
+
+    def test_no_rules_file_is_todays_behaviour(self):
+        self._crew(rules=None)
+        self._create(max_runtime_seconds=0)
+
+    def test_a_satisfied_rule_lets_the_card_through(self):
+        self._crew([self._rule()])
+        self._create(max_runtime_seconds=7200)
+
+    def test_a_violated_rule_refuses_with_id_reason_and_fix(self):
+        self._crew([self._rule()])
+        with self.assertRaises(PermissionError) as ctx:
+            self._create(max_runtime_seconds=0)
+        msg = str(ctx.exception)
+        self.assertIn("rule 'runtime-required'", msg)
+        self.assertIn("0 kills the worker mid-run", msg)
+        self.assertIn("fix: set 7200", msg)
+        self.assertIn("max_runtime_seconds is 0", msg)
+
+    def test_every_failure_is_reported_at_once(self):
+        self._crew([
+            self._rule(),
+            {"id": "needs-workspace", "scope": {"crew": "pay"},
+             "assert": [{"arg": "workspace_path", "required": True}],
+             "because": "no workspace", "fix": "set it"},
+        ])
+        with self.assertRaises(PermissionError) as ctx:
+            self._create(max_runtime_seconds=0)
+        msg = str(ctx.exception)
+        self.assertIn("rule 'runtime-required'", msg)
+        self.assertIn("rule 'needs-workspace'", msg)
+        self.assertIn("2 rule(s)", msg)
+
+    def test_the_first_line_of_the_refusal_names_the_first_rule(self):
+        self._crew([self._rule()])
+        with self.assertRaises(PermissionError) as ctx:
+            self._create(max_runtime_seconds=0)
+        body = str(ctx.exception).splitlines()[1]
+        self.assertTrue(body.startswith("rule "), body)
+
+    # --- scoping
+
+    def test_when_kind_scopes_the_rule(self):
+        self._crew([self._rule(when={"kind": "phase"})])
+        self._create(max_runtime_seconds=0, body="kind=research")   # untouched
+        with self.assertRaises(PermissionError):
+            self._create(max_runtime_seconds=0, body="kind=phase")
+
+    def test_creator_scope_only_bites_its_creator(self):
+        self._crew([self._rule(scope={"crew": "pay", "creator": "ghost"})])
+        self._create(max_runtime_seconds=0)  # caller unresolved in tests -> not 'ghost'
+
+    def test_a_rule_scoped_to_another_crew_is_untouched(self):
+        self._crew([self._rule(scope={"crew": "other"})])
+        self._create(max_runtime_seconds=0)
+
+    def test_body_first_line_block_is_the_first_non_empty_line(self):
+        self._crew([{"id": "header", "scope": {"crew": "pay"},
+                     "assert": [{"body": "regex", "pattern": r"^plans=1",
+                                 "where": "first-line-block"}],
+                     "because": "one plan per card", "fix": "write plans=1"}])
+        self._create(body="\n\nplans=1 · base=abc\nrest")
+        with self.assertRaises(PermissionError):
+            self._create(body="\n\nnotes first\nplans=1")
+
+    # --- the claim seam
+
+    def _board_db(self, **row):
+        board = self.root / "kanban" / "boards" / "default"
+        board.mkdir(parents=True, exist_ok=True)
+        (board / "board.json").write_text(json.dumps({"slug": "default", "name": "d"}))
+        db = self.root / "kanban.db"
+        con = sqlite3.connect(db)
+        con.execute("create table tasks (id text primary key, title text, body text, assignee text,"
+                    " created_by text, workspace_kind text, workspace_path text, branch_name text,"
+                    " max_runtime_seconds int, skills text, status text)")
+        card = {"id": "t_1", "title": "t", "body": "b", "assignee": "exec", "created_by": "lead",
+                "workspace_kind": "dir", "workspace_path": "/w", "branch_name": "",
+                "max_runtime_seconds": 0, "skills": "", "status": "ready"}
+        card.update(row)
+        con.execute(f"insert into tasks ({','.join(card)}) values "
+                    f"({','.join('?' for _ in card)})", tuple(card.values()))
+        con.commit()
+        con.close()
+
+    def _claim(self):
+        calls = []
+
+        class _Done:
+            returncode = 0
+            stderr = ""
+
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), _Done())[1]
+        try:
+            crew.block_violating_claim(task_id="t_1", assignee="exec", board="default")
+        finally:
+            crew.subprocess.run = real
+        return calls
+
+    def test_claim_blocks_a_card_that_violates_a_rule(self):
+        self._crew([self._rule()])
+        self._board_db()
+        calls = self._claim()
+        self.assertEqual(len(calls), 1)
+        joined = " ".join(calls[0])
+        self.assertIn("rule 'runtime-required'", joined)
+        self.assertIn("max_runtime_seconds is 0", joined)
+
+    def test_claim_lets_a_card_that_satisfies_the_rules(self):
+        self._crew([self._rule()])
+        self._board_db(max_runtime_seconds=7200)
+        self.assertEqual(self._claim(), [])
+
+    # --- editing the file changes behaviour on the next call
+
+    def test_no_cache_between_calls(self):
+        self._crew([self._rule()])
+        with self.assertRaises(PermissionError):
+            self._create(max_runtime_seconds=0)
+        self.rules.write_text(json.dumps({"rules": []}), encoding="utf-8")
+        self._create(max_runtime_seconds=0)
+
+    # --- validating the file itself
+
+    def test_check_flags_the_kind_hole(self):
+        """`when.kind` protects only the cards that declare kind — the hole he named."""
+        self._crew([self._rule(when={"kind": "phase"})])
+        problems = crew.check_rules_file("pay", crew.load()["pay"])
+        self.assertTrue(any("escapes them all" in p for p in problems), problems)
+
+    def test_check_accepts_a_file_that_closes_the_kind_hole(self):
+        self._crew([
+            {"id": "kind-required", "scope": {"crew": "pay"},
+             "assert": [{"body": "regex", "pattern": r"kind=\w+", "where": "first-line-block"}],
+             "because": "every card declares its kind", "fix": "add kind=<type>"},
+            self._rule(when={"kind": "phase"}),
+        ])
+        self.assertEqual(crew.check_rules_file("pay", crew.load()["pay"]), [])
+
+    def test_check_flags_duplicates_unknown_asserts_and_non_members(self):
+        self._crew([self._rule(), self._rule(),
+                    {"id": "weird", "scope": {"crew": "pay", "assignee": "ghost"},
+                     "assert": [{"nonsense": True}]}])
+        problems = crew.check_rules_file("pay", crew.load()["pay"])
+        self.assertTrue(any("duplicate rule id" in p for p in problems), problems)
+        self.assertTrue(any("unsupported assert" in p for p in problems), problems)
+        self.assertTrue(any("is not a member" in p for p in problems), problems)
+
+    def test_external_without_timeout_is_flagged(self):
+        self._crew([{"id": "lint", "scope": {"crew": "pay"},
+                     "external": {"cmd": "true"}, "because": "x", "fix": "y"}])
+        problems = crew.check_rules_file("pay", crew.load()["pay"])
+        self.assertTrue(any("timeout_seconds" in p for p in problems), problems)
+
+    # --- the commands
+
+    def test_set_refuses_an_invalid_file_and_leaves_the_crew_alone(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        self.rules.write_text(json.dumps({"rules": [{"id": "x", "assert": [{"wat": 1}]}]}))
+        out = crew.handle_command(f"rules pay set {self.rules}")
+        self.assertIn("REFUSED", out)
+        self.assertNotIn("rules_file", crew.load()["pay"])
+
+    def test_test_runs_a_dry_run(self):
+        self._crew([self._rule()])
+        card = self.root / "card.json"
+        card.write_text(json.dumps({"board": "default", "assignee": "exec",
+                                    "max_runtime_seconds": 0}))
+        out = crew.handle_command(f"rules pay test {card}")
+        self.assertIn("would be REFUSED", out)
+        self.assertIn("rule 'runtime-required'", out)
+
+    def test_rules_listing_names_the_file_and_order(self):
+        self._crew([self._rule()])
+        out = crew.handle_command("rules pay")
+        self.assertIn(str(self.rules), out)
+        self.assertIn("1. runtime-required", out)
+
+
 if __name__ == "__main__":
     unittest.main()
