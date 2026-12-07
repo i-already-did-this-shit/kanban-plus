@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s tests -v
 import importlib.util
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -506,6 +507,49 @@ class DoctorTest(unittest.TestCase):
     def test_command_routes_to_doctor(self):
         self._profile("good")
         self.assertIn("kanban-plus doctor", crew.handle_command("doctor"))
+
+
+class LocateBoardTest(unittest.TestCase):
+    """Which board a card is on, read from the databases instead of a payload that omits it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        os.environ["HERMES_REAL_HOME"] = str(self.root)
+        os.environ["HERMES_BOARDS_ROOT"] = str(self.root / "kanban" / "boards")
+        os.environ["HERMES_CREW_FILE"] = str(self.root / "crews.json")
+        (self.root / "kanban").mkdir(parents=True, exist_ok=True)
+        self._db(self.root / "kanban.db", "t_default_card")
+        board = self.root / "kanban" / "boards" / "other"
+        board.mkdir(parents=True)
+        (board / "board.json").write_text(json.dumps({"slug": "other", "name": "Other"}),
+                                          encoding="utf-8")
+        self._db(board / "kanban.db", "t_other_card")
+
+    def _db(self, path, task_id):
+        con = sqlite3.connect(path)
+        con.execute("create table tasks (id text primary key)")
+        con.execute("insert into tasks (id) values (?)", (task_id,))
+        con.commit()
+        con.close()
+
+    def tearDown(self):
+        for key in ("HERMES_REAL_HOME", "HERMES_BOARDS_ROOT", "HERMES_CREW_FILE"):
+            os.environ.pop(key, None)
+        self.tmp.cleanup()
+
+    def test_finds_the_default_board(self):
+        self.assertEqual(crew.locate_board("t_default_card"), "default")
+
+    def test_finds_a_secondary_board(self):
+        """The claim payload omits the board; before this, every card was judged as 'default'."""
+        self.assertEqual(crew.locate_board("t_other_card"), "other")
+
+    def test_unknown_card_is_none(self):
+        self.assertIsNone(crew.locate_board("t_nope"))
+
+    def test_empty_id_is_none(self):
+        self.assertIsNone(crew.locate_board(""))
 
 
 if __name__ == "__main__":

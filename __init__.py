@@ -166,6 +166,46 @@ def all_boards() -> dict[str, dict[str, Any]]:
     return {slug: meta for slug, meta in boards.items() if not meta.get("archived")}
 
 
+def board_dbs() -> list[tuple[str, Path]]:
+    """Every live board with the database that holds its tasks.
+
+    ``default`` keeps its tasks in ``<data home>/kanban.db``; every other board owns
+    ``boards/<slug>/kanban.db``. Knowing both is what lets a hook answer "which board is this card
+    on?" without trusting a payload that does not carry the board.
+    """
+    dbs = [(DEFAULT_BOARD, data_home() / "kanban.db")]
+    dbs += [(slug, boards_root() / slug / "kanban.db") for slug in sorted(all_boards())
+            if slug != DEFAULT_BOARD]
+    return dbs
+
+
+def locate_board(task_id: str) -> Optional[str]:
+    """The board a card lives on, read from the databases — None when no board has it.
+
+    The ``kanban_task_claimed`` payload does not carry the board; falling back to ``default`` made
+    the claim hook judge and block a card against another board's crew, and the block itself ran
+    against the wrong database ("kanban: unknown task"). The card id is the one fact the payload
+    always gets right, so the board is derived from it. Read-only, one query per board.
+    """
+    if not task_id:
+        return None
+    for slug, db in board_dbs():
+        if not db.exists():
+            continue
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                found = con.execute("select 1 from tasks where id = ? limit 1",
+                                    (task_id,)).fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        if found:
+            return slug
+    return None
+
+
 def workdir_clash(slug: str, boards: dict[str, dict[str, Any]]) -> Optional[str]:
     """The other board sharing this board's workdir, or None.
 
@@ -532,7 +572,7 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     """
     if not task_id:
         return
-    board = board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
+    board = locate_board(task_id) or board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
     match = crew_for_board(board, load())
     if match is None:
         # Same rule on the path no tool hook sees (CLI assign, dashboard click): a board with no
@@ -564,12 +604,14 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
 
     Fires in the WORKER process, so the worker's profile must carry this plugin; without it the
     crew's return rule does not run at all (measured limitation, not an assumption). ``card``
-    files a new card for the recipient, which the dispatcher then executes like any other; the
-    return edge obeys the same allowlist, which is what stops an unauthorized A->B->A.
+    files a new card for the recipient, which the dispatcher then executes like any other. No
+    allowlist edge is required: "only the lead may call, everyone returns to the lead" has edges in
+    one direction only, so demanding one would make the declared return impossible. The loop brake
+    is that a card is never returned to its own assignee.
     """
     if not task_id:
         return
-    board = board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
+    board = locate_board(task_id) or board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
     match = crew_for_board(board, load())
     if match is None:
         return
