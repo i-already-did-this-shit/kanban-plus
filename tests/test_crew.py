@@ -675,6 +675,13 @@ class RulesTest(unittest.TestCase):
         self.assertIn("fix: set 7200", msg)
         self.assertIn("max_runtime_seconds is 0", msg)
 
+    def test_a_missing_value_says_missing(self):
+        """A CLI card leaves max_runtime NULL, not 0 — the refusal should say which it is."""
+        self._crew([self._rule()])
+        with self.assertRaises(PermissionError) as ctx:
+            self._create()
+        self.assertIn("max_runtime_seconds is missing (must be >= 600)", str(ctx.exception))
+
     def test_every_failure_is_reported_at_once(self):
         self._crew([
             self._rule(),
