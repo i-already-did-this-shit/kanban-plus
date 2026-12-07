@@ -376,8 +376,13 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
 
     board = args.get("board")
     if not isinstance(board, str) or not board.strip():
-        # A card context may inherit the board; a global default may not.
-        board = os.environ.get("HERMES_KANBAN_BOARD")
+        # Only a real card context may inherit the board: a worker acting on its own card has
+        # BOTH HERMES_KANBAN_TASK and HERMES_KANBAN_BOARD set. HERMES_KANBAN_BOARD alone is the
+        # chat session's "current board", and accepting it is what made this rule inert in
+        # exactly the case it exists to catch (measured: a card with no `board` landed on
+        # `default` because the env carried it).
+        if os.environ.get("HERMES_KANBAN_TASK"):
+            board = os.environ.get("HERMES_KANBAN_BOARD")
     if not isinstance(board, str) or not board.strip():
         raise PermissionError(_board_required_message(crews))
     board = board.strip()
