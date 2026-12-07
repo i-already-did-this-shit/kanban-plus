@@ -349,6 +349,35 @@ class CrewRulesTest(unittest.TestCase):
         out = crew.handle_command("can pay lead outsider")
         self.assertIn("não são crewmates", out)
 
+    def test_coverage_reports_missing_plugin(self):
+        root = Path(self.tmp.name) / "profiles"
+        (root / "has").mkdir(parents=True)
+        (root / "has" / "config.yaml").write_text(
+            "plugins:\n  enabled:\n    - kanban-plus\n", encoding="utf-8")
+        (root / "hasnt").mkdir(parents=True)
+        (root / "hasnt" / "config.yaml").write_text(
+            "plugins:\n  enabled:\n    - other\n", encoding="utf-8")
+        os.environ["HERMES_PROFILES_ROOT"] = str(root)
+        try:
+            self.assertTrue(crew.plugin_enabled("has"))
+            self.assertFalse(crew.plugin_enabled("hasnt"))
+            self.assertFalse(crew.plugin_enabled("missing-profile"))
+            self.assertEqual(crew.coverage({"profiles": ["has", "hasnt"]}), ["hasnt"])
+        finally:
+            os.environ.pop("HERMES_PROFILES_ROOT", None)
+
+    def test_disabled_entry_wins_over_enabled(self):
+        root = Path(self.tmp.name) / "profiles"
+        (root / "p").mkdir(parents=True)
+        (root / "p" / "config.yaml").write_text(
+            "plugins:\n  enabled:\n    - kanban-plus\n  disabled:\n    - kanban-plus\n",
+            encoding="utf-8")
+        os.environ["HERMES_PROFILES_ROOT"] = str(root)
+        try:
+            self.assertFalse(crew.plugin_enabled("p"))
+        finally:
+            os.environ.pop("HERMES_PROFILES_ROOT", None)
+
     def test_command_sets_return(self):
         out = crew.handle_command("return pay card rev")
         self.assertIn("card de retorno para 'rev'", out)
