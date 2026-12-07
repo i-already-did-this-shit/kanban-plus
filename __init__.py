@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
@@ -282,13 +283,18 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     if profile_name and profile_name in (crew.get("profiles") or []):
         return
     reason = _refusal("kanban_task_claimed", profile_name or "(unknown)", crew_name, board, crew)
-    hermes = os.environ.get("HERMES_BIN") or "hermes"
+    # Absolute path first: a dispatcher or worker may run with a PATH that does not include
+    # /opt/hermes/bin, and a block that silently fails is worse than no rule at all.
+    hermes = os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/opt/hermes/bin/hermes"
     try:
-        subprocess.run([hermes, "kanban", "--board", board, "block", task_id, "--kind",
-                        "needs_input", reason], check=False, timeout=30,
-                       capture_output=True, text=True)
+        result = subprocess.run([hermes, "kanban", "--board", board, "block", task_id, "--kind",
+                                 "needs_input", reason], check=False, timeout=30,
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            logger.error("kanban-plus: block of %s on board %s FAILED (rc=%s): %s",
+                         task_id, board, result.returncode, (result.stderr or "").strip()[:300])
     except (OSError, subprocess.SubprocessError):
-        logger.exception("hermes-crew: could not block %s on board %s", task_id, board)
+        logger.exception("kanban-plus: could not block %s on board %s", task_id, board)
 
 
 # ---------------------------------------------------------------- /crew
