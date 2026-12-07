@@ -369,10 +369,6 @@ def doctor() -> str:
                          f"{len(missing)} without the plugin"
                          + (f": {', '.join(missing)}" if missing else ""))
 
-    free_boards = [slug for slug in sorted(all_boards()) if crew_for_board(slug, crews) is None]
-    if free_boards:
-        lines.append(f"boards without a crew (inert): {', '.join(free_boards)}")
-
     broken = [s for s in verdicts if not s["verdict"].startswith(("ok", "not installed"))]
     issues = len(broken) + sum(len(coverage(c)) for c in crews.values())
     lines.append(f"verdict:  {'ok' if issues == 0 else str(issues) + ' issue(s)'}")
