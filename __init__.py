@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any, Optional
@@ -223,7 +224,66 @@ def find_boards(text: str, crews: dict[str, dict[str, Any]]) -> str:
     return "\n".join(hits)
 
 
-def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **_: Any) -> None:
+STATE_ENV = "HERMES_STATE_DB"
+
+
+def state_db() -> Path:
+    """The state DB of the profile this process runs for, read-only."""
+    explicit = os.environ.get(STATE_ENV)
+    if explicit:
+        return Path(explicit).expanduser()
+    home = os.environ.get("HERMES_HOME") or "/opt/data/profiles/jimmy"
+    return Path(home) / "state.db"
+
+
+def caller_profile(session_id: str = "", **_: Any) -> str:
+    """Which profile is making this call.
+
+    `pre_tool_call` carries no profile field (measured: tool_name, args, task_id, session_id,
+    conversation_id, tool_call_id, turn_id, api_request_id), so the caller is resolved from the
+    session row — read-only, never a guess. A worker is unambiguous: its card IS its identity.
+    """
+    task = os.environ.get("HERMES_KANBAN_TASK")
+    if task:
+        return os.environ.get("HERMES_PROFILE") or ""
+    if not session_id:
+        return ""
+    try:
+        con = sqlite3.connect(f"file:{state_db()}?mode=ro", uri=True, timeout=2)
+    except sqlite3.Error:
+        return ""
+    try:
+        row = con.execute("select profile_name from sessions where id=?", (session_id,)).fetchone()
+    except sqlite3.Error:
+        return ""
+    finally:
+        con.close()
+    return (row[0] if row and isinstance(row[0], str) else "")
+
+
+def can_call(crew: dict[str, Any], caller: str, callee: str) -> bool:
+    """Is ``caller`` allowed to assign work to ``callee`` inside this crew?
+
+    Absent ``can_call`` keeps today's behaviour (any crewmate may assign to any crewmate).
+    Present, it is a strict allowlist: a caller that is not named can call nobody.
+    """
+    edges = crew.get("can_call")
+    if not isinstance(edges, dict):
+        return True
+    return callee in (edges.get(caller) or [])
+
+
+def return_target(crew: dict[str, Any]) -> tuple[str, str]:
+    """(mode, to) for handing the answer back inside this crew. mode: card | off."""
+    spec = crew.get("return")
+    if not isinstance(spec, dict):
+        spec = {}
+    mode = str(spec.get("mode") or "off").strip().lower()
+    to = str(spec.get("to") or "").strip()
+    return (mode, to)
+
+
+def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> None:
     """Refuse an assignment that does not name a board, or names one whose crew the
     assignee is not in.
 
@@ -261,9 +321,26 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **_: Any) 
     if match is None:
         return  # a board nobody claimed is free, exactly as today
     crew_name, crew = match
-    if assignee.strip() in (crew.get("profiles") or []):
-        return
-    raise PermissionError(_refusal(tool_name, assignee.strip(), crew_name, board, crew))
+    if assignee.strip() not in (crew.get("profiles") or []):
+        raise PermissionError(_refusal(tool_name, assignee.strip(), crew_name, board, crew))
+
+    # "Who may call whom" is a rule OF THE CREW, not of the profile: the same profile can be a
+    # lead in one crew and a leaf in another. The caller is read from the session row because
+    # `pre_tool_call` carries no profile field.
+    caller = caller_profile(session_id=str(kw.get("session_id") or ""))
+    if not caller:
+        logger.warning(
+            "kanban-plus: caller profile unknown for an assignment on board '%s' (crew '%s'); "
+            "can_call not enforced on this call", board, crew_name)
+    elif not can_call(crew, caller, assignee.strip()):
+        edges = crew.get("can_call") or {}
+        allowed = ", ".join(edges.get(caller) or []) or "(ninguém)"
+        raise PermissionError(
+            f"crew '{crew_name}': profile '{caller}' cannot assign work to '{assignee.strip()}'.\n"
+            f"What '{caller}' may call: {allowed}\n"
+            f"Fix: assign to one of those, or add the edge with /crew can {crew_name} {caller} "
+            f"{assignee.strip()}."
+        )
 
 
 def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "", **_: Any) -> None:
@@ -297,6 +374,50 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
         logger.exception("kanban-plus: could not block %s on board %s", task_id, board)
 
 
+def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
+                     assignee: str = "", summary: str = "", **_: Any) -> None:
+    """Give the completed card's answer back inside the crew, as the crew declared.
+
+    `kanban_task_completed` fires in the WORKER process, so the worker's profile must carry
+    this plugin; without it the crew's return rule simply does not run (measured limitation,
+    not an assumption). Mode `card` files a new card for the recipient — the dispatcher then
+    executes it like any other; mode `off` does nothing. The return edge is subject to the
+    same `can_call` allowlist, which is what stops an A→B→A loop nobody authorized.
+    """
+    if not task_id:
+        return
+    board = board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
+    crews = load()
+    match = crew_for_board(board, crews)
+    if match is None:
+        return
+    crew_name, crew = match
+    mode, to = return_target(crew)
+    if mode != "card" or not to:
+        return
+    if to not in (crew.get("profiles") or []):
+        logger.warning("kanban-plus: crew '%s' returns to '%s', who is not a crewmate; skipped",
+                       crew_name, to)
+        return
+    author = profile_name or assignee
+    if author and not can_call(crew, author, to):
+        logger.warning("kanban-plus: crew '%s' has no edge '%s -> %s'; return skipped",
+                       crew_name, author, to)
+        return
+    hermes = os.environ.get("HERMES_BIN") or shutil.which("hermes") or "/opt/hermes/bin/hermes"
+    title = f"retorno de {task_id}: {author or 'worker'}"
+    try:
+        result = subprocess.run(
+            [hermes, "kanban", "--board", board, "create", title, "--assignee", to,
+             "--body", summary or "(o card original fechou sem summary)"],
+            check=False, timeout=60, capture_output=True, text=True)
+        if result.returncode != 0:
+            logger.error("kanban-plus: return card for %s FAILED (rc=%s): %s",
+                         task_id, result.returncode, (result.stderr or "").strip()[:300])
+    except (OSError, subprocess.SubprocessError):
+        logger.exception("kanban-plus: could not file the return card for %s", task_id)
+
+
 # ---------------------------------------------------------------- /crew
 
 
@@ -328,6 +449,55 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return describe_board(parts[1], crews)
     if parts[0] in {"find", "search"}:
         return find_boards(" ".join(parts[1:]), crews)
+    if parts[0] == "can":
+        # /crew can <crew> <from> <to,to,...>   |   /crew can <crew> <from> -   (limpa a aresta)
+        if len(parts) < 4:
+            return "uso: /crew can <crew> <quem_chama> <quem_pode,quem_pode> | - para limpar"
+        name, caller = parts[1], parts[2]
+        if name not in crews:
+            return f"crew '{name}' não existe"
+        crew = crews[name]
+        people = crew.get("profiles") or []
+        if caller not in people:
+            return f"'{caller}' não é crewmate de '{name}'. Crewmates: {', '.join(people) or '-'}"
+        edges = crew.get("can_call")
+        if not isinstance(edges, dict):
+            edges = {}
+        targets = [t.strip() for t in ",".join(parts[3:]).split(",") if t.strip()]
+        if targets == ["-"]:
+            edges.pop(caller, None)
+        else:
+            outsiders = [t for t in targets if t not in people]
+            if outsiders:
+                return (f"não são crewmates de '{name}': {', '.join(outsiders)}. "
+                        f"Crewmates: {', '.join(people)}")
+            edges[caller] = targets
+        crew["can_call"] = edges
+        save(crews)
+        if not edges:
+            return f"crew '{name}': can_call vazio — qualquer crewmate pode chamar qualquer um"
+        resumo = "; ".join(f"{k} -> {', '.join(v)}" for k, v in sorted(edges.items())) or "-"
+        return f"crew '{name}' can_call: {resumo}"
+    if parts[0] in {"return", "devolver"}:
+        # /crew return <crew> off   |   /crew return <crew> card <profile>
+        if len(parts) < 3:
+            return "uso: /crew return <crew> off | card <profile>"
+        name, mode = parts[1], parts[2].lower()
+        if name not in crews:
+            return f"crew '{name}' não existe"
+        crew = crews[name]
+        if mode in {"off", "none"}:
+            crew["return"] = {"mode": "off", "to": ""}
+            save(crews)
+            return f"crew '{name}': retorno desligado"
+        if mode != "card" or len(parts) < 4:
+            return "uso: /crew return <crew> card <profile>"
+        to = parts[3]
+        if to not in (crew.get("profiles") or []):
+            return f"'{to}' não é crewmate de '{name}'"
+        crew["return"] = {"mode": "card", "to": to}
+        save(crews)
+        return f"crew '{name}': ao concluir, cria card de retorno para '{to}'"
     if parts[0] in {"list", "ls"}:
         if not crews:
             return "nenhuma crew. Use: /crew new <nome>"
@@ -395,5 +565,6 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
 def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", guard_tool_call)
     ctx.register_hook("kanban_task_claimed", block_violating_claim)
+    ctx.register_hook("kanban_task_completed", hand_answer_back)
     ctx.register_command("crew", handler=handle_command,
-                         description="Crews do kanban: profiles + boards por tripulação.")
+                         description="Crews do kanban: profiles, boards, quem chama quem, retorno.")
