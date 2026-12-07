@@ -153,12 +153,17 @@ def board_meta(slug: str) -> dict[str, Any]:
 
 
 def all_boards() -> dict[str, dict[str, Any]]:
-    """Every board on disk, keyed by slug — the only identity that cannot be ambiguous."""
+    """Every LIVE board, keyed by slug — the only identity that cannot be ambiguous.
+
+    Archiving keeps the directory and its ``board.json`` behind (``archived: true``), so a reader
+    that stops at "the file exists" reports boards that no longer exist for every other purpose.
+    """
     try:
         slugs = [p.name for p in boards_root().iterdir() if (p / "board.json").exists()]
     except OSError:
         return {}
-    return {slug: board_meta(slug) for slug in slugs}
+    boards = {slug: board_meta(slug) for slug in slugs}
+    return {slug: meta for slug, meta in boards.items() if not meta.get("archived")}
 
 
 def workdir_clash(slug: str, boards: dict[str, dict[str, Any]]) -> Optional[str]:
@@ -285,6 +290,11 @@ def return_target(crew: dict[str, Any]) -> tuple[str, str]:
     return str(spec.get("mode") or "off").strip().lower(), str(spec.get("to") or "").strip()
 
 
+def home_of(profile: str) -> Path:
+    """The home of an arbitrary profile. ``default`` keeps its home at the data home."""
+    return data_home() if profile == "default" else profiles_root() / profile
+
+
 def profile_config(profile: str) -> Path:
     """The ``config.yaml`` of one profile.
 
@@ -292,9 +302,81 @@ def profile_config(profile: str) -> Path:
     ``<data home>/config.yaml`` and not ``<data home>/profiles/default/config.yaml`` — a reader
     that assumes the second form reports the dispatcher's profile as unconfigured.
     """
-    if profile == "default":
-        return data_home() / "config.yaml"
-    return profiles_root() / profile / "config.yaml"
+    return home_of(profile) / "config.yaml"
+
+
+def install_state(profile: str) -> dict[str, Any]:
+    """What this profile's install of kanban-plus looks like — one verdict, with the reason.
+
+    The checks are the ones that actually fail in practice: the plugin directory missing, a
+    symlink whose target was moved, a manifest that belongs to another plugin, and a plugin that
+    is on disk but not in ``plugins.enabled`` (which looks installed and does nothing).
+    """
+    path = home_of(profile) / "plugins" / "kanban-plus"
+    if not os.path.lexists(path):
+        return {"profile": profile, "verdict": "not installed", "path": str(path)}
+    if not path.exists():
+        return {"profile": profile, "verdict": "broken: dangling symlink", "path": str(path)}
+    manifest = path / "plugin.yaml"
+    try:
+        name = next((line.split(":", 1)[1].strip().strip("'\"")
+                     for line in manifest.read_text(encoding="utf-8").splitlines()
+                     if line.startswith("name:")), "")
+    except OSError:
+        return {"profile": profile, "verdict": "broken: no plugin.yaml", "path": str(path)}
+    if name != "kanban-plus":
+        return {"profile": profile, "verdict": f"broken: manifest names '{name}'", "path": str(path)}
+    if not (path / "__init__.py").is_file():
+        return {"profile": profile, "verdict": "broken: no __init__.py", "path": str(path)}
+    if not plugin_enabled(profile):
+        return {"profile": profile, "verdict": "installed, disabled", "path": str(path)}
+    return {"profile": profile, "verdict": "ok", "path": str(path.resolve())}
+
+
+def all_profile_names() -> list[str]:
+    """Every profile that exists, ``default`` first — the set a doctor has to look at."""
+    names = ["default"]
+    root = profiles_root()
+    try:
+        names += sorted(p.name for p in root.iterdir() if (p / "config.yaml").exists())
+    except OSError:
+        pass
+    return names
+
+
+def doctor() -> str:
+    """Audit where kanban-plus is installed and whether each install can work."""
+    lines = ["kanban-plus doctor"]
+    store = store_path()
+    try:
+        store.read_text(encoding="utf-8")
+        mode = oct(store.stat().st_mode & 0o777)
+        lines.append(f"store:    {store} readable ({mode})")
+    except OSError:
+        lines.append(f"store:    {store} missing or unreadable (no crews can be enforced)")
+
+    lines.append("profiles:")
+    verdicts = [install_state(p) for p in all_profile_names()]
+    for state in verdicts:
+        lines.append(f"  {state['profile']:32s} {state['verdict']:28s} {state['path']}")
+
+    crews = load()
+    if crews:
+        lines.append("crews:")
+        for name, crew in sorted(crews.items()):
+            missing = coverage(crew)
+            lines.append(f"  {name:20s} {len(crew.get('profiles') or [])} members, "
+                         f"{len(missing)} without the plugin"
+                         + (f": {', '.join(missing)}" if missing else ""))
+
+    free_boards = [slug for slug in sorted(all_boards()) if crew_for_board(slug, crews) is None]
+    if free_boards:
+        lines.append(f"boards without a crew (inert): {', '.join(free_boards)}")
+
+    broken = [s for s in verdicts if not s["verdict"].startswith(("ok", "not installed"))]
+    issues = len(broken) + sum(len(coverage(c)) for c in crews.values())
+    lines.append(f"verdict:  {'ok' if issues == 0 else str(issues) + ' issue(s)'}")
+    return "\n".join(lines)
 
 
 def plugin_enabled(profile: str) -> bool:
@@ -530,6 +612,7 @@ USAGE = (
     "  /crew boards <name> <b1,b2,...>\n"
     "  /crew can <name> <caller> <callee,callee> | - to clear\n"
     "  /crew return <name> card <profile> | off\n"
+    "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew rm <name>"
 )
 
@@ -637,6 +720,8 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_can(crews, parts)
     if parts[0] == "return":
         return _cmd_return(crews, parts)
+    if parts[0] == "doctor":
+        return doctor()
 
     verb, rest = parts[0], parts[1:]
     if verb == "new":

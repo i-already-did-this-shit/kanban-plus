@@ -182,6 +182,14 @@ class BoardsTest(unittest.TestCase):
         self.assertEqual(crew.board_meta("gamma")["name"], "Reports")
         self.assertEqual(crew.board_meta("nope"), {})
 
+    def test_archived_board_is_not_listed(self):
+        """Archiving leaves the directory and its board.json behind; it is still gone."""
+        meta = json.loads((self.root / "boards" / "gamma" / "board.json").read_text())
+        meta["archived"] = True
+        (self.root / "boards" / "gamma" / "board.json").write_text(json.dumps(meta))
+        self.assertNotIn("gamma", crew.all_boards())
+        self.assertIn("alpha", crew.all_boards())
+
     def test_describe_board_answers_crew_and_crewmates(self):
         crew.save({"pay": {"profiles": ["jimmy", "reviewer"], "boards": ["gamma"]}})
         out = crew.describe_board("gamma", crew.load())
@@ -419,6 +427,85 @@ class CrewRulesTest(unittest.TestCase):
         out = crew.handle_command("return pay card rev")
         self.assertIn("files a return card for 'rev'", out)
         self.assertEqual(crew.load()["pay"]["return"], {"mode": "card", "to": "rev"})
+
+
+class DoctorTest(unittest.TestCase):
+    """The install audit: what the doctor says about a profile that is broken, and why."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        os.environ["HERMES_REAL_HOME"] = str(self.root)
+        os.environ["HERMES_CREW_FILE"] = str(self.root / "crews.json")
+        self.profiles = self.root / "profiles"
+        self.profiles.mkdir()
+
+    def tearDown(self):
+        for key in ("HERMES_REAL_HOME", "HERMES_CREW_FILE"):
+            os.environ.pop(key, None)
+        self.tmp.cleanup()
+
+    def _profile(self, name, plugins_enabled=("kanban-plus",), plugin_dir=True, manifest_name="kanban-plus"):
+        home = self.profiles / name
+        home.mkdir(parents=True, exist_ok=True)
+        enabled = "".join(f"    - {p}\n" for p in plugins_enabled)
+        (home / "config.yaml").write_text(f"plugins:\n  enabled:\n{enabled}", encoding="utf-8")
+        if plugin_dir:
+            target = home / "plugins" / "kanban-plus"
+            target.mkdir(parents=True)
+            (target / "plugin.yaml").write_text(f"name: {manifest_name}\nversion: 0.1.0\n",
+                                                encoding="utf-8")
+            (target / "__init__.py").write_text("def register(ctx): pass\n", encoding="utf-8")
+        return home
+
+    def test_ok(self):
+        self._profile("good")
+        self.assertEqual(crew.install_state("good")["verdict"], "ok")
+
+    def test_installed_but_disabled(self):
+        self._profile("off", plugins_enabled=("other",))
+        self.assertEqual(crew.install_state("off")["verdict"], "installed, disabled")
+
+    def test_not_installed(self):
+        self._profile("bare", plugin_dir=False)
+        self.assertEqual(crew.install_state("bare")["verdict"], "not installed")
+
+    def test_dangling_symlink(self):
+        home = self._profile("dangle", plugin_dir=False)
+        (home / "plugins").mkdir(exist_ok=True)
+        (home / "plugins" / "kanban-plus").symlink_to(self.root / "gone")
+        self.assertEqual(crew.install_state("dangle")["verdict"], "broken: dangling symlink")
+
+    def test_manifest_of_another_plugin(self):
+        self._profile("wrong", manifest_name="hermes-crew")
+        self.assertIn("manifest names 'hermes-crew'", crew.install_state("wrong")["verdict"])
+
+    def test_missing_init(self):
+        home = self._profile("noinit")
+        (home / "plugins" / "kanban-plus" / "__init__.py").unlink()
+        self.assertEqual(crew.install_state("noinit")["verdict"], "broken: no __init__.py")
+
+    def test_doctor_reports_profiles_crews_boards_and_verdict(self):
+        self._profile("good")
+        self._profile("off", plugins_enabled=("other",))
+        crew.save({"pay": {"profiles": ["good", "off"], "boards": []}})
+        out = crew.doctor()
+        self.assertIn("kanban-plus doctor", out)
+        self.assertIn("good", out)
+        self.assertIn("installed, disabled", out)
+        self.assertIn("pay", out)
+        self.assertIn("1 without the plugin", out)
+        self.assertIn("issue(s)", out)
+
+    def test_doctor_is_clean_when_everything_is_right(self):
+        self._profile("good")
+        crew.save({"pay": {"profiles": ["good"], "boards": []}})
+        out = crew.doctor()
+        self.assertIn("verdict:  ok", out)
+
+    def test_command_routes_to_doctor(self):
+        self._profile("good")
+        self.assertIn("kanban-plus doctor", crew.handle_command("doctor"))
 
 
 if __name__ == "__main__":
