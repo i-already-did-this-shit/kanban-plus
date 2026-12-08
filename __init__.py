@@ -1001,8 +1001,10 @@ def format_failures(failures: list[dict[str, Any]], board: str) -> str:
     # what fired. It still says "refused", so the source is not mistaken for a premise or a slot.
     lines = ["refused by rules: " + ", ".join(f["id"] for f in failures)]
     for index, failure in enumerate(failures):
-        head = f"rule '{failure['id']}': " + (failure.get("because") or "refused")
-        lines.append(head if index == 0 else f"{index + 1}. {head}")
+        # Numbered from 1 for every rule: a list that starts at 2 makes the reader think a
+        # rule went missing.
+        head = f"{index + 1}. rule '{failure['id']}': " + (failure.get("because") or "refused")
+        lines.append(head)
         for problem in failure.get("problems") or []:
             lines.append(f"   - {problem}")
         if failure.get("fix"):
@@ -1237,7 +1239,7 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
     if failures:
         raise PermissionError(
             signed(f"refused on board '{board}' — {len(failures)} rule(s):\n")
-            + format_failures(failures, board))
+            + format_failures(failures, board) + "\n" + files_state(crew_name, crew))
 
 
 def block_and_tell(board: str, task_id: str, reason: str, what: str) -> None:
@@ -1303,8 +1305,11 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
             card_now = card_view(row=row, board=board)
             failures = card_failures(crew_name, crew, card_now, board)
             if failures:
-                block_and_tell(board, task_id, format_failures(failures, board),
-                               f"block of {task_id} on board {board} (rules)")
+                note = (format_failures(failures, board) + "\n"
+                        + files_state(crew_name, crew) + "\n"
+                        + f"the shape the claim hands this card: "
+                          f"hermes kanban context {task_id}")
+                block_and_tell(board, task_id, note, f"block of {task_id} on board {board}")
             return
         workers = crew_workers(crew)
         block_and_tell(board, task_id,
@@ -1337,6 +1342,28 @@ def _plugin_rev() -> str:
 
 
 PLUGIN_REV = _plugin_rev()
+
+
+def files_state(name: str, crew: dict[str, Any]) -> str:
+    """One line on the state of the crew's own files, appended to what the plugin says.
+
+    The crew's agent writes rules.json and rounds.json by hand and cannot run the check
+    commands itself. Telling it, on every refusal, whether the files it just wrote are valid
+    turns "I edited in the dark" into a fact it reads in place.
+    """
+    rules, rules_errors = load_rules(name, crew)
+    round_errors = validate_rounds(name)
+    parts = []
+    if rules_errors:
+        parts.append(f"rules: INVALID — {rules_errors[0]}")
+    else:
+        parts.append(f"rules: {len(rules)} ok")
+    if round_errors:
+        parts.append(f"rounds: INVALID — {round_errors[0]} (run /crew rounds {name} check)")
+    else:
+        table, _ = load_rounds(name)
+        parts.append("rounds: none" if not table else f"rounds: {len(table['rounds'])} ok")
+    return "files: " + " · ".join(parts)
 
 
 def signed(text: str) -> str:

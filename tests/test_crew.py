@@ -782,6 +782,19 @@ class RulesTest(unittest.TestCase):
         self._board_db(created_by="user")
         self.assertEqual(self._claim(), [])
 
+    def test_files_state_line_says_whether_the_crew_files_are_valid(self):
+        self._crew([self._rule()])
+        self._rounds(draft={})
+        self.assertEqual(crew.files_state("pay", crew.load()["pay"]),
+                         "files: rules: 1 ok · rounds: 1 ok")
+
+    def test_claim_block_carries_the_file_state_and_the_context_hint(self):
+        self._crew([self._rule()])
+        self._board_db(max_runtime_seconds=0)
+        joined = " ".join(" ".join(c) for c in self._claim())
+        self.assertIn("files: rules: 1 ok", joined)
+        self.assertIn("hermes kanban context t_1", joined)
+
     def test_claim_blocks_a_card_that_violates_a_rule(self):
         self._crew([self._rule()])
         self._board_db()
