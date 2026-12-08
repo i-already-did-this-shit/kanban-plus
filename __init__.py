@@ -657,10 +657,19 @@ def _assert_failures(spec: dict[str, Any], card: dict[str, Any], board: str) -> 
                 return [f"{name} is {number:g}, must be <= {float(spec['lte']):g}"]
         if "matches" in spec and not re.search(str(spec["matches"]), str(value or "")):
             return [f"{name} does not match /{spec['matches']}/"]
-        if spec.get("each") == "nonempty":
+        if "each" in spec:
             items = value if isinstance(value, list) else ([value] if value else [])
-            if not items or any(not str(i).strip() for i in items):
-                return [f"{name} has an empty entry"]
+            each = spec["each"]
+            if each == "nonempty":
+                if not items or any(not str(i).strip() for i in items):
+                    return [f"{name} has an empty entry"]
+            elif isinstance(each, dict) and "matches" in each:
+                pattern = str(each["matches"])
+                bad = [str(i) for i in items if not re.search(pattern, str(i))]
+                if bad:
+                    return [f"{name} has entries that do not match /{pattern}/: {', '.join(bad)}"]
+            else:
+                return [f"unsupported 'each' {each!r} — use \"nonempty\" or {{\"matches\": \"...\"}}"]
         return []
     if "body" in spec:
         body = str(card.get("body") or "")
@@ -1332,13 +1341,28 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                 + "\n".join(f"  - {p}" for p in problems))
     if sub == "test":
         if len(parts) < 4:
-            return "usage: /crew rules test <crew> <card.json>"
-        try:
-            card = json.loads(Path(parts[3]).expanduser().read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return f"cannot read {parts[3]}: {exc}"
-        board = str(card.get("board") or next(iter(crew.get("boards") or []), DEFAULT_BOARD))
-        failures = evaluate_rules(name, crew, card_view(args=card), board)
+            return "usage: /crew rules test <crew> <card.json | t_xxx> [create|refuse]"
+        target = parts[3]
+        if target.startswith("t_"):
+            # A real card beats a card the author invented: the invented one carries the author's
+            # blind spots, and a rule that only fails on the blind spots is not proven.
+            row, found = {}, ""
+            for candidate in (crew.get("boards") or []):
+                row = task_row(candidate, target)
+                if row:
+                    found = candidate
+                    break
+            if not row:
+                return f"no card {target} on the boards of crew '{name}'"
+            card, board = card_view(row=row, board=found), found
+        else:
+            try:
+                card = json.loads(Path(target).expanduser().read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return f"cannot read {target}: {exc}"
+            board = str(card.get("board") or next(iter(crew.get("boards") or []), DEFAULT_BOARD))
+            card = card_view(args=card)
+        failures = evaluate_rules(name, crew, card, board)
         expected = parts[4].strip().lower() if len(parts) > 4 else ""
         verdict = ("refuse" if failures else "create")
         if expected in {"create", "refuse"} and expected != verdict:

@@ -986,6 +986,27 @@ class RulesTest(unittest.TestCase):
         self.assertIn("rules file ok", crew.handle_command("rules pay check"))
         self.assertIn("already has", crew.handle_command("rules pay init"))
 
+    def test_each_matches_checks_every_entry(self):
+        self._crew([{"id": "skills-prefix", "scope": {"crew": "pay"},
+                     "assert": [{"arg": "skills", "each": {"matches": "^gsd-agent-"}}],
+                     "because": "x", "fix": "y"}])
+        self._create(skills=["gsd-agent-a", "gsd-agent-b"])
+        with self.assertRaises(PermissionError) as ctx:
+            self._create(skills=["gsd-agent-a", "outra"])
+        self.assertIn("do not match", str(ctx.exception))
+
+    def test_test_accepts_a_real_card_from_the_board(self):
+        """A card the author invented carries the author's blind spots; the board's does not."""
+        self._crew([self._rule()])
+        self._board_db(max_runtime_seconds=0)
+        out = crew.handle_command("rules pay test t_1")
+        self.assertIn("rule 'runtime-required'", out)
+        self.assertIn("max_runtime_seconds is 0", out)
+
+    def test_test_on_an_unknown_card_says_so(self):
+        self._crew([self._rule()])
+        self.assertIn("no card t_nope", crew.handle_command("rules pay test t_nope"))
+
     def test_test_flags_a_wrong_expectation(self):
         self._crew([self._rule()])
         card = self.root / "c.json"
