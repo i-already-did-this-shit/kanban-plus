@@ -973,6 +973,27 @@ class RulesTest(unittest.TestCase):
         self.assertIn("would be REFUSED", out)
         self.assertIn("rule 'runtime-required'", out)
 
+    def test_help_prints_the_vocabulary(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        out = crew.handle_command("rules pay help")
+        self.assertIn("first-line-block", out)
+        self.assertIn("running_by_assignee", out)
+        self.assertIn("Python re", out)
+
+    def test_init_writes_a_valid_file_and_refuses_a_second_time(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        self.assertIn("wrote", crew.handle_command("rules pay init"))
+        self.assertIn("rules file ok", crew.handle_command("rules pay check"))
+        self.assertIn("already has", crew.handle_command("rules pay init"))
+
+    def test_test_flags_a_wrong_expectation(self):
+        self._crew([self._rule()])
+        card = self.root / "c.json"
+        card.write_text(json.dumps({"board": "default", "assignee": "exec",
+                                    "max_runtime_seconds": 7200}))
+        self.assertIn("WRONG EXPECTATION", crew.handle_command(f"rules pay test {card} refuse"))
+        self.assertIn("would be created", crew.handle_command(f"rules pay test {card} create"))
+
     def test_rules_listing_names_the_file_and_order(self):
         self._crew([self._rule()])
         out = crew.handle_command("rules pay")

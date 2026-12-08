@@ -1173,7 +1173,7 @@ USAGE = (
     "  /crew can <name> <caller> <callee,callee> | - to clear\n"
     "  /crew workers <name> <p1,p2,...> | - to let every member execute\n"
     "  /crew return <name> card <profile> | off\n"
-    "  /crew rules <name> [check | test <card.json>]  the crew's own contract\n"
+    "  /crew rules <name> [help | init | check | test <card.json> [create|refuse]]\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew rm <name>"
 )
@@ -1253,8 +1253,43 @@ def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -
     return f"crew '{name}': boards = {items}{note}"
 
 
+RULES_HELP = """\
+/crew rules <crew>            mostra o que esta carregado, na ordem
+/crew rules <crew> check      valida o arquivo
+/crew rules <crew> test <f>   dry-run com um card em JSON
+/crew rules <crew> init       cria um arquivo inicial com as tres regras basicas
+
+ARQUIVO (um lugar so, derivado): <data home>/kanban/crews/<slug>/rules.json
+
+{ "rules": [ { "id": "<nome curto>", "scope": {...}, "when": {...},
+               "assert": [ ... ], "external": {...},
+               "because": "<por que existe>", "fix": "<o que escrever>" } ] }
+
+scope  filtra A QUEM se aplica:   crew, creator, assignee, board
+when   filtra O CARD:             kind (token kind= nas 5 primeiras linhas), workspace_kind
+
+assert (o que precisa ser verdade):
+  {"arg": "max_runtime_seconds", "required": true}
+  {"arg": "max_runtime_seconds", "gte": 600}          (lte tambem)
+  {"arg": "branch_name", "matches": "^agent-"}
+  {"arg": "skills", "each": "nonempty"}
+  {"body": "contains", "text": "aceite="}
+  {"body": "regex", "pattern": "^kind=(plan|fix)", "where": "first-line-block|anywhere"}
+  {"count": "running_by_assignee", "lt": 2}
+
+external (o check proprio da crew, roda a cada card):
+  {"cmd": "./lint.sh", "timeout_seconds": 5, "cwd": "crew_home|board_workdir"}
+  cmd tem de resolver DENTRO do home da crew; stdin = card em JSON; stdout = corpo da
+  recusa; exit != 0, timeout ou erro de execucao recusam.
+
+Regras do motor: pattern e Python re (use \\s, nunca [[:space:]]); first-line-block e a
+primeira linha NAO VAZIA; todas as falhas aparecem juntas, numeradas; assertiva desconhecida
+recusa em voz alta; arquivo invalido recusa todo card da crew ate ser corrigido.
+"""
+
+
 def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
-    """`/crew rules <crew> [check | test <card.json>]` — the crew's own contract."""
+    """`/crew rules <crew> [help | init | check | test <card.json> [create|refuse]]`."""
     if len(parts) < 2:
         return "usage: /crew rules <crew> [check | test <card.json>]"
     name = parts[1]
@@ -1262,6 +1297,33 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         return f"crew '{name}' does not exist"
     crew = crews[name]
     sub = parts[2] if len(parts) > 2 else ""
+    if sub in {"help", "-h", "--help"}:
+        return RULES_HELP
+    if sub == "init":
+        path = default_rules_path(name)
+        if path.exists():
+            return (f"crew '{name}' already has {path} — edit it, or delete it to start over")
+        starter = {"rules": [
+            {"id": "kind-required", "scope": {"crew": name},
+             "assert": [{"body": "regex", "pattern": "^kind=(plan|feature|fix)",
+                         "where": "first-line-block"}],
+             "because": "todo card diz o que e; sem isso uma regra escopada por kind nao o alcanca",
+             "fix": "comece o corpo com kind=plan, kind=feature ou kind=fix"},
+            {"id": "aceite-required", "scope": {"crew": name},
+             "assert": [{"body": "contains", "text": "aceite="}],
+             "because": "trabalho sem criterio de aceite nao tem como ser julgado",
+             "fix": "escreva aceite=<como se sabe que esta pronto>"},
+            {"id": "runtime-required", "scope": {"crew": name},
+             "assert": [{"arg": "max_runtime_seconds", "gte": 600}],
+             "because": "0 mata o worker no meio e o relatorio se perde",
+             "fix": "defina max_runtime_seconds=1800"},
+        ]}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(starter, indent=2, ensure_ascii=False) + "\n",
+                        encoding="utf-8")
+        problems = check_rules_file(name, crew)
+        return (f"crew '{name}': wrote {path}" + ("" if not problems
+                else "\nBUT: " + "; ".join(problems)))
     if sub in {"check", "validate"}:
         problems = check_rules_file(name, crew)
         if not problems:
@@ -1277,6 +1339,12 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             return f"cannot read {parts[3]}: {exc}"
         board = str(card.get("board") or next(iter(crew.get("boards") or []), DEFAULT_BOARD))
         failures = evaluate_rules(name, crew, card_view(args=card), board)
+        expected = parts[4].strip().lower() if len(parts) > 4 else ""
+        verdict = ("refuse" if failures else "create")
+        if expected in {"create", "refuse"} and expected != verdict:
+            return (f"WRONG EXPECTATION — you expected '{expected}' and the rules say "
+                    f"'{verdict}'.\n" + (format_failures(failures, board) if failures
+                                          else "no rule refuses it"))
         if not failures:
             return f"would be created on board '{board}': no rule refuses it"
         return f"would be REFUSED on board '{board}':\n" + format_failures(failures, board)
