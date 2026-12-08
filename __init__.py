@@ -1236,7 +1236,7 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
     failures = card_failures(crew_name, crew, card, board)
     if failures:
         raise PermissionError(
-            f"refused on board '{board}' — {len(failures)} rule(s):\n"
+            signed(f"refused on board '{board}' — {len(failures)} rule(s):\n")
             + format_failures(failures, board))
 
 
@@ -1247,10 +1247,12 @@ def block_and_tell(board: str, task_id: str, reason: str, what: str) -> None:
     nothing else. The reason has to travel with the card, in the same shape as the create-time
     refusal — otherwise the only way to learn which rule fired is opening the database.
     """
+    signed_reason = signed(reason)
     _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
-                 "--kind", "needs_input", reason], what)
+                 "--kind", "needs_input", signed_reason], what)
     _run_kanban([_hermes_bin(), "kanban", "--board", board, "comment", task_id,
-                 "--author", "kanban-plus", "--max-len", "2000", reason], f"comment of {task_id}")
+                 "--author", "kanban-plus", "--max-len", "2000", signed_reason],
+                f"comment of {task_id}")
 
 
 def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "",
@@ -1315,6 +1317,31 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
                       f"profile '{who or '(unknown)'}' is not a member of it.",
                       f"assign a member of '{crew_name}' and reclaim the card.")
     block_and_tell(board, task_id, str(reason), f"block of {task_id} on board {board}")
+
+
+def _plugin_rev() -> str:
+    """Short git revision of the running plugin, read once at import.
+
+    A live session cannot tell an old module from a fixed one, and that doubt costs a debugging
+    round: the refusal says which revision refused it.
+    """
+    try:
+        out = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent),
+                              "rev-parse", "--short", "HEAD"],
+                             capture_output=True, text=True, timeout=3)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+PLUGIN_REV = _plugin_rev()
+
+
+def signed(text: str) -> str:
+    """Every message the plugin authors carries the revision that authored it."""
+    return f"[kanban-plus {PLUGIN_REV}] {text}"
 
 
 def card_failures(name: str, crew: dict[str, Any], card: dict[str, Any],
@@ -1390,7 +1417,7 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
     note = round_exits(crew_name, card_view(row=task_row(board, task_id), board=board))
     if note:
         _run_kanban([_hermes_bin(), "kanban", "--board", board, "comment", task_id,
-                     "--author", "kanban-plus", "--max-len", "2000", note],
+                     "--author", "kanban-plus", "--max-len", "2000", signed(note)],
                     f"round note on {task_id}")
     mode, to = return_target(crew)
     if mode != "card" or not to:
