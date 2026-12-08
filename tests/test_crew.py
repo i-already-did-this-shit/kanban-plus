@@ -1017,6 +1017,15 @@ class RulesTest(unittest.TestCase):
         self.assertIn("REFUSED: runtime-required", out)
         self.assertIn("1 card(s) checked, 1 would be refused", out)
 
+    def test_batch_summary_is_one_line_per_card(self):
+        self._crew([self._rule()])
+        self._board_db(max_runtime_seconds=0)
+        out = crew.handle_command("rules pay test --board default --summary")
+        lines = [l for l in out.splitlines() if l.strip().startswith("t_")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("runtime-required", lines[0])
+        self.assertNotIn("must be >=", out)  # no per-problem detail
+
     def test_batch_blocked_only_looks_at_blocked(self):
         self._crew([self._rule()])
         self._board_db(max_runtime_seconds=0)     # status ready

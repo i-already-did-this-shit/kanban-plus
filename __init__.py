@@ -1368,14 +1368,15 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             return ("usage: /crew rules test <crew> <card.json | t_xxx> [create|refuse]\n"
                     "       /crew rules test <crew> --blocked\n"
                     "       /crew rules test <crew> --board <slug>")
-        if parts[3] == "--blocked" or parts[3] == "--board":
-            if parts[3] == "--board":
-                if len(parts) < 5:
-                    return "usage: /crew rules test <crew> --board <slug>"
+        if "--blocked" in parts or "--board" in parts:
+            summary = "--summary" in parts
+            if len(parts) > 3 and parts[3] == "--board":
+                if len(parts) < 5 or parts[4].startswith("--"):
+                    return "usage: /crew rules test <crew> --board <slug> [--summary]"
                 boards = [parts[4]]
             else:
                 boards = list(crew.get("boards") or [])
-            statuses = ("blocked",) if parts[3] == "--blocked" else ("blocked", "ready", "todo")
+            statuses = ("blocked",) if "--blocked" in parts else ("blocked", "ready", "todo")
             out, refused = ["crew '%s' — cards in %s:" % (name, ", ".join(statuses))], 0
             total = 0
             for board in boards:
@@ -1383,11 +1384,15 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                     total += 1
                     failures = evaluate_rules(name, crew, card_view(row=row, board=board), board)
                     if not failures:
-                        out.append(f"  {row['id']}  {board}  ok")
+                        out.append(f"  {row['id']}  ok" if summary
+                                   else f"  {row['id']}  {board}  ok")
                         continue
                     refused += 1
                     ids = ", ".join(f["id"] for f in failures)
-                    out.append(f"  {row['id']}  {board}  REFUSED: {ids}")
+                    out.append(f"  {row['id']}  {ids}" if summary
+                               else f"  {row['id']}  {board}  REFUSED: {ids}")
+                    if summary:
+                        continue
                     for failure in failures:
                         for problem in failure.get("problems") or []:
                             out.append(f"      - {problem}")
