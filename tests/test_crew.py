@@ -98,8 +98,8 @@ class CrewTest(unittest.TestCase):
             crew.block_violating_claim(task_id="t_1", assignee="lead", board="default")
         finally:
             crew.subprocess.run = real
-        self.assertEqual(len(calls), 1)
-        self.assertIn("does not execute", " ".join(calls[0]))
+        self.assertTrue(any("block" in c for c in calls), calls)
+        self.assertIn("does not execute", " ".join(" ".join(c) for c in calls))
 
     def test_claim_lets_a_worker_through(self):
         crew.save({"pay": {"profiles": ["lead", "exec"], "boards": ["default"],
@@ -191,10 +191,11 @@ class CrewTest(unittest.TestCase):
             crew.block_violating_claim(task_id="t_1", profile_name="outsider", board="default")
         finally:
             crew.subprocess.run = real
-        self.assertEqual(len(calls), 1)
-        self.assertTrue(calls[0][0].endswith("hermes"), calls[0][0])
-        self.assertEqual(calls[0][1:5], ["kanban", "--board", "default", "block"])
-        self.assertIn("t_1", calls[0])
+        block_calls = [c for c in calls if "block" in c]
+        self.assertEqual(len(block_calls), 1, calls)
+        self.assertTrue(block_calls[0][0].endswith("hermes"), block_calls[0][0])
+        self.assertEqual(block_calls[0][1:5], ["kanban", "--board", "default", "block"])
+        self.assertIn("t_1", block_calls[0])
 
     def test_claim_inside_the_crew_does_nothing(self):
         self._crew()
@@ -288,8 +289,8 @@ class BoardsTest(unittest.TestCase):
             crew.block_violating_claim(task_id="t_9", assignee="worker", board="gamma")
         finally:
             crew.subprocess.run = real
-        self.assertEqual(len(calls), 1)
-        self.assertIn("belongs to no crew", " ".join(calls[0]))
+        self.assertTrue(any("block" in c for c in calls), calls)
+        self.assertIn("belongs to no crew", " ".join(" ".join(c) for c in calls))
 
     def test_crew_boards_refuses_shared_workdir(self):
         crew.handle_command("new pay")
@@ -767,12 +768,26 @@ class RulesTest(unittest.TestCase):
             crew.subprocess.run = real
         return calls
 
+    def test_claim_blocks_a_card_from_an_unknown_creator(self):
+        """A machine that never passes through tool or CLI was never refusable."""
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"], "workers": ["exec"]}})
+        self._board_db(created_by="auto-decomposer")
+        calls = self._claim()
+        joined = " ".join(" ".join(c) for c in calls)
+        self.assertIn("creator-known", joined)
+        self.assertIn("auto-decomposer", joined)
+
+    def test_claim_lets_a_card_from_the_user_through(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"], "workers": ["exec"]}})
+        self._board_db(created_by="user")
+        self.assertEqual(self._claim(), [])
+
     def test_claim_blocks_a_card_that_violates_a_rule(self):
         self._crew([self._rule()])
         self._board_db()
         calls = self._claim()
-        self.assertEqual(len(calls), 1)
-        joined = " ".join(calls[0])
+        joined = " ".join(" ".join(c) for c in calls)
+        self.assertTrue(any("block" in c for c in calls), calls)
         self.assertIn("rule 'runtime-required'", joined)
         self.assertIn("max_runtime_seconds is 0", joined)
 

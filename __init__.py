@@ -1091,13 +1091,24 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
 
     card = card_view(args)
     card["created_by"] = caller
-    logger.warning("kanban-plus probe: args=%r kind=%r max_runtime=%r crew=%r",
-                   sorted(args), card.get("kind"), card.get("max_runtime_seconds"), crew_name)
     failures = evaluate_rules(crew_name, crew, card, board)
     if failures:
         raise PermissionError(
             f"refused on board '{board}' — {len(failures)} rule(s):\n"
             + format_failures(failures, board))
+
+
+def block_and_tell(board: str, task_id: str, reason: str, what: str) -> None:
+    """Block the card and leave the refusal as a comment on it.
+
+    A block is only a status change: the person or agent reading the card sees `blocked` and
+    nothing else. The reason has to travel with the card, in the same shape as the create-time
+    refusal — otherwise the only way to learn which rule fired is opening the database.
+    """
+    _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
+                 "--kind", "needs_input", reason], what)
+    _run_kanban([_hermes_bin(), "kanban", "--board", board, "comment", task_id,
+                 "--author", "kanban-plus", "--max-len", "2000", reason], f"comment of {task_id}")
 
 
 def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "",
@@ -1114,13 +1125,28 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     if match is None:
         # Same rule on the path no tool hook sees (CLI assign, dashboard click): a board with no
         # crew is inert, so a card that reached the dispatcher is stopped here instead of running.
-        _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
-                     "--kind", "needs_input",
-                     f"board '{board}' belongs to no crew, so it may not take work. "
-                     f"Put it in a crew first: `/crew boards <crew> {board}`."],
-                    f"block of {task_id} on crewless board {board}")
+        block_and_tell(board, task_id,
+                       f"board '{board}' belongs to no crew, so it may not take work. "
+                       f"Put it in a crew first: `/crew boards <crew> {board}`.",
+                       f"block of {task_id} on crewless board {board}")
         return
     crew_name, crew = match
+    # A card can also be born from a machine that never passes through the tool or the CLI: the
+    # auto-decomposer, a cron, a swarm. Such a card was never refusable, so it cannot be assumed
+    # to follow the crew's contract — it is stopped and the crew decides, instead of a worker
+    # discovering it mid-run.
+    row = task_row(board, task_id)
+    creator = str(row.get("created_by") or "")
+    known = set(crew.get("profiles") or []) | {"user", ""}
+    if creator not in known:
+        block_and_tell(board, task_id,
+                       f"refused by rules: creator-known\n"
+                       f"rule 'creator-known': card created by '{creator}', which does not pass "
+                       f"through the card rules — a tool call or a CLI from a profile can be "
+                       f"refused, a machine cannot. Review the card and recreate it from a "
+                       f"profile of '{crew_name}', or adopt it deliberately.",
+                       f"block of {task_id} on board {board} (unknown creator)")
+        return
     # The rule is about the profile that will EXECUTE the card, so the assignee decides. The
     # payload's `profile_name` is the dispatching profile, which is a different thing and is what
     # made the first live run block for the wrong reason (it named `default`, not the assignee).
@@ -1130,27 +1156,22 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
             # The card arrived as the crew allows; the crew's own rules get the last word, and
             # here they are evaluated against what the card ACTUALLY carries in the database,
             # because this hook is handed only the id.
-            failures = evaluate_rules(crew_name, crew,
-                                      card_view(row=task_row(board, task_id), board=board), board)
+            failures = evaluate_rules(crew_name, crew, card_view(row=row, board=board), board)
             if failures:
-                _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
-                             "--kind", "needs_input", format_failures(failures, board)],
-                            f"block of {task_id} on board {board} (rules)")
+                block_and_tell(board, task_id, format_failures(failures, board),
+                               f"block of {task_id} on board {board} (rules)")
             return
         workers = crew_workers(crew)
-        _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
-                     "--kind", "needs_input",
-                     f"crew '{crew_name}': profile '{who}' is a member but does not execute "
-                     f"cards. Who executes: {', '.join(workers)}. Assign to one of those and "
-                     f"reclaim the card."],
-                    f"block of {task_id} on board {board} (not a worker)")
+        block_and_tell(board, task_id,
+                       f"crew '{crew_name}': profile '{who}' is a member but does not execute "
+                       f"cards. Who executes: {', '.join(workers)}. Assign to one of those and "
+                       f"reclaim the card.",
+                       f"block of {task_id} on board {board} (not a worker)")
         return
     reason = _refusal(crew_name, board, crew,
                       f"profile '{who or '(unknown)'}' is not a member of it.",
                       f"assign a member of '{crew_name}' and reclaim the card.")
-    _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
-                 "--kind", "needs_input", str(reason)],
-                f"block of {task_id} on board {board}")
+    block_and_tell(board, task_id, str(reason), f"block of {task_id} on board {board}")
 
 
 def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
