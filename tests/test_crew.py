@@ -782,6 +782,20 @@ class RulesTest(unittest.TestCase):
         self._board_db(created_by="user")
         self.assertEqual(self._claim(), [])
 
+    def test_external_is_told_which_seam_it_runs_in(self):
+        """The check must not have to guess which door it stands in."""
+        self._crew([])
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        script = home / "seam.sh"
+        python = "import json,sys; print(json.load(sys.stdin)['seam']); sys.exit(1)"
+        script.write_text("#!/bin/sh\npython3 -c " + json.dumps(python) + "\n")
+        script.chmod(0o755)
+        spec = {"cmd": "./seam.sh", "timeout_seconds": 5}
+        card = {"id": "t_1", "body": "x"}
+        self.assertIn("claim", crew.run_external(spec, card, "default", "pay", "claim")[0])
+        self.assertIn("create", crew.run_external(spec, card, "default", "pay", "create")[0])
+
     def test_files_state_line_says_whether_the_crew_files_are_valid(self):
         self._crew([self._rule()])
         self._rounds(draft={})

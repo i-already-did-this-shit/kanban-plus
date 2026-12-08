@@ -887,8 +887,14 @@ def resolve_external_cmd(cmd: str, name: str) -> tuple[list[str], list[str]]:
 
 
 def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
-                 name: str = "") -> list[str]:
-    """Run the crew's own check. Non-zero, timeout or launch error all refuse."""
+                 name: str = "", seam: str = "create") -> list[str]:
+    """Run the crew's own check. Non-zero, timeout or launch error all refuse.
+
+    The card on stdin carries ``seam``: ``create`` or ``claim``. The claim hands over a shape the
+    core has rewritten (a branch name, a workspace path), so a check that measures those fields
+    needs to know which door it is standing in. The plugin does not interpret the field and does
+    not try to make one seam look like the other — it only says where the check is running.
+    """
     cmd = str(spec.get("cmd") or "").strip()
     if not cmd:
         return ["external rule has no cmd"]
@@ -901,7 +907,9 @@ def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
         timeout = 5.0
     workdir = external_workdir(spec, board, name)
     try:
-        result = subprocess.run(argv, input=json.dumps(card, ensure_ascii=False),
+        payload = dict(card)
+        payload["seam"] = seam
+        result = subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False),
                                 capture_output=True, text=True, timeout=timeout,
                                 cwd=str(workdir) if workdir else None,
                                 env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -952,7 +960,7 @@ def task_row(board: str, task_id: str) -> dict[str, Any]:
 
 
 def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
-                   board: str) -> list[dict[str, Any]]:
+                   board: str, seam: str = "create") -> list[dict[str, Any]]:
     """Every rule that refuses this card, all of them, in file order.
 
     All at once on purpose: one refusal per attempt turns a seven-line header into seven round
@@ -985,7 +993,7 @@ def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
                 problems += _assert_failures(spec, normalized, board)
         external = rule.get("external")
         if isinstance(external, dict):
-            problems += run_external(external, normalized, board, crew_name)
+            problems += run_external(external, normalized, board, crew_name, seam)
         if problems:
             failures.append({"id": str(rule.get("id") or "(no id)"),
                              "because": str(rule.get("because") or ""),
@@ -1303,7 +1311,7 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
             # here they are evaluated against what the card ACTUALLY carries in the database,
             # because this hook is handed only the id.
             card_now = card_view(row=row, board=board)
-            failures = card_failures(crew_name, crew, card_now, board)
+            failures = card_failures(crew_name, crew, card_now, board, seam="claim")
             if failures:
                 note = (format_failures(failures, board) + "\n"
                         + files_state(crew_name, crew) + "\n"
@@ -1372,13 +1380,13 @@ def signed(text: str) -> str:
 
 
 def card_failures(name: str, crew: dict[str, Any], card: dict[str, Any],
-                  board: str) -> list[dict[str, Any]]:
+                  board: str, seam: str = "create") -> list[dict[str, Any]]:
     """Everything that refuses this card, in one place: the crew's rules and the round check.
 
     Every seam calls this — create, claim, dry-run and batch — so a card is judged by the same
     code wherever it is measured.
     """
-    failures = evaluate_rules(name, crew, card, board)
+    failures = evaluate_rules(name, crew, card, board, seam)
     round_problems = check_round(name, card)
     if round_problems:
         failures.insert(0, {"id": "round-known",
@@ -1693,7 +1701,13 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                 return f"cannot read {target}: {exc}"
             board = str(card.get("board") or next(iter(crew.get("boards") or []), DEFAULT_BOARD))
             card = card_view(args=card)
-        failures = card_failures(name, crew, card, board)
+        seam = "create"
+        if "--seam" in parts:
+            index = parts.index("--seam")
+            seam = parts[index + 1] if len(parts) > index + 1 else "create"
+            if seam not in {"create", "claim"}:
+                return "usage: --seam create|claim"
+        failures = card_failures(name, crew, card, board, seam)
         expected = parts[4].strip().lower() if len(parts) > 4 else ""
         verdict = ("refuse" if failures else "create")
         if expected in {"create", "refuse"} and expected != verdict:

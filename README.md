@@ -49,6 +49,12 @@ guard, the dispatcher's for the claim block, the worker's for the return card.
 /crew return payments card reviewer # a finished card files a return card for reviewer
 /crew return payments off
 /crew rm payments
+/crew rules payments check           # is the crew's rules file valid?
+/crew rules payments test t_abc123   # what would the rules say about this real card?
+/crew rules payments test --blocked  # the whole backlog at once (--board <slug> too)
+/crew rules payments test --blocked --summary
+/crew rounds payments [check]        # the crew's stage table
+/crew doctor                         # per-profile install and coverage
 ```
 
 ## The store
@@ -79,6 +85,62 @@ stays free.
 - **Duplicate display names inside a crew** are refused. Slugs are the identity; a repeated name
   is what makes a person or an agent pick the wrong board.
 
+## Card rules
+
+A crew states its contract in `<HERMES_REAL_HOME>/kanban/crews/<crew>/rules.json`, and the plugin
+only evaluates it — it knows no field of any domain. One place, derived from the crew's home;
+there is no configurable path, because a second way to say the same thing fails silently.
+
+The file is read on **every** call, at both seams, and every failing rule is reported at once:
+
+```
+refused by rules: kind-required, header-fields
+1. rule 'kind-required': <because>
+   - the first non-empty line does not match /^kind=(plan|fix)/
+   fix: <fix>
+```
+
+Vocabulary: `kind` (token in the first five lines), `assert` (`required`, `gte`, `lte`,
+`matches`, `each: nonempty|matches`, `count: running_by_assignee`), `body` (`contains`, `regex`,
+`where: first-line-block`), `external`, `scope` (`crew`, `creator`, `assignee`, `when.kind`),
+`because`, `fix`. Every failure `id` is the first line, because that is the part a truncated
+reader still sees.
+
+Two checks are built in, not rule vocabulary: a card whose `created_by` is neither a crew member
+nor `user` is refused (`creator-known`) — a machine was never refusable and cannot be assumed to
+follow the contract — and the round token below.
+
+## Rounds
+
+A crew that has stages writes them in `<crew home>/rounds.json`; a crew without that file behaves
+as if rounds did not exist.
+
+```json
+{"require_round": true,
+ "rounds": [{"round": "draft", "artifact": "post.md",
+             "green": {"to": "editor", "who": "crewmate"},
+             "red":   {"to": "author", "who": "crewmate"}}]}
+```
+
+A card says `round=<value>` in its body, like `kind=`. When a card finishes, the plugin leaves a
+comment with both ways out and the artifact of that round — the map, never the decision: it does
+not read the artifact and does not guess a verdict. `who` is free text; the plugin does not know
+what a profile, a flow or an owner is and must not learn.
+
+## The external check
+
+`external` runs the crew's own script with the card on stdin and `cwd` `board_workdir`
+or `crew_home`. `timeout_seconds` is mandatory. Non-zero, a timeout or a launch error all refuse,
+and the script's stdout is the refusal text.
+
+The payload is the card contract — `id`, `board`, `title`, `body`, `assignee`, `created_by`,
+`status`, `workspace_kind`, `workspace_path`, `branch_name`, `skills`, `max_runtime_seconds`,
+`kind`, `round` — plus one envelope field:
+
+- `seam`: `create` or `claim`. The claim hands over a shape core has rewritten (a branch name,
+  a workspace path), so a check that measures those fields has to know which door it stands in.
+  The plugin never simulates one seam in the other.
+
 ## Known limits
 
 - A dashboard click is blocked at the claim, not at the click: preventing the click needs core
@@ -90,5 +152,5 @@ stays free.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 38 tests, no Hermes needed
+python3 -m unittest discover -s tests -v     # 116 tests, no Hermes needed
 ```
