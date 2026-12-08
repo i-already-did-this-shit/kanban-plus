@@ -1032,8 +1032,14 @@ class RulesTest(unittest.TestCase):
     def _rounds(self, require=True, **stages):
         home = crew.crew_home("pay")
         home.mkdir(parents=True, exist_ok=True)
-        table = {"require_round": require,
-                 "rounds": [{"round": name, **spec} for name, spec in stages.items()]}
+        entries = []
+        for stage, spec in stages.items():
+            entries.append({"round": stage,
+                            "artifact": spec.get("artifact", "out.txt"),
+                            "green": spec.get("green", {"to": "next-green"}),
+                            "red": spec.get("red", {"to": "next-red"}),
+                            **{k: v for k, v in spec.items() if k == "because"}})
+        table = {"require_round": require, "rounds": entries}
         (home / "rounds.json").write_text(json.dumps(table), encoding="utf-8")
 
     def test_unknown_round_is_refused_with_the_accepted_values(self):
@@ -1068,6 +1074,38 @@ class RulesTest(unittest.TestCase):
         self.assertIn("green → editor (crewmate)", text)
         self.assertIn("red → author", text)
         self.assertIn("artifact of this round: post.md", text)
+
+    def test_rounds_check_reports_a_missing_exit(self):
+        self._crew([])
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rounds.json").write_text(json.dumps({"rounds": [
+            {"round": "draft", "artifact": "post.md", "green": {"to": "editor"}}]}))
+        out = crew.handle_command("rounds pay check")
+        self.assertIn("INVALID", out)
+        self.assertIn("'red' is missing", out)
+
+    def test_rounds_check_reports_an_unknown_key_and_a_duplicate(self):
+        self._crew([])
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rounds.json").write_text(json.dumps({"rounds": [
+            {"round": "draft", "artifact": "a", "green": {"to": "x"}, "red": {"to": "y"},
+             "owner": "jimmy"},
+            {"round": "draft", "artifact": "b", "green": {"to": "x"}, "red": {"to": "y"}}]}))
+        out = crew.handle_command("rounds pay check")
+        self.assertIn("unknown key 'owner'", out)
+        self.assertIn("declared twice", out)
+
+    def test_rounds_check_says_ok_for_a_good_table(self):
+        self._crew([])
+        self._rounds(draft={"artifact": "post.md", "green": {"to": "editor"},
+                            "red": {"to": "author"}})
+        self.assertIn("rounds file ok — 1 stage(s)", crew.handle_command("rounds pay check"))
+
+    def test_rounds_check_without_a_table_is_not_an_error(self):
+        self._crew([])
+        self.assertIn("Not an error", crew.handle_command("rounds pay check"))
 
     def test_rounds_command_lists_the_table(self):
         self._crew([])

@@ -586,6 +586,88 @@ def load_rounds(name: str) -> tuple[dict[str, Any], list[str]]:
     return table, []
 
 
+ROUND_KEYS = {"round": str, "artifact": str, "green": None, "red": None, "because": str}
+ROUND_SHAPE = ('{"require_round": true,\n'
+               ' "rounds": [{"round": "draft", "artifact": "post.md",\n'
+               '             "green": {"to": "editor", "who": "crewmate"},\n'
+               '             "red":   {"to": "author", "who": "crewmate"},\n'
+               '             "because": "why this stage exists"}]}')
+
+
+def validate_rounds(name: str) -> list[str]:
+    """Every way the round table can be wrong, named with the stage it is wrong in.
+
+    An absent table is not an error: a crew without stages behaves as if rounds never existed.
+    """
+    path = rounds_path(name)
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"{path}: not readable as JSON — {exc}"]
+    if not isinstance(data, dict):
+        return [f"{path}: the top level must be an object, not {type(data).__name__}"]
+    errors: list[str] = []
+    for key in data:
+        if key not in {"require_round", "rounds"}:
+            errors.append(f"unknown key '{key}' at the top level — accepted: require_round, rounds")
+    if "require_round" in data and not isinstance(data["require_round"], bool):
+        errors.append("'require_round' must be true or false")
+    rounds = data.get("rounds")
+    if not isinstance(rounds, list) or not rounds:
+        return errors + [f"'rounds' must be a non-empty list — shape: {ROUND_SHAPE}"]
+    seen: set[str] = set()
+    for index, entry in enumerate(rounds):
+        if not isinstance(entry, dict):
+            errors.append(f"rounds[{index}] must be an object")
+            continue
+        stage = str(entry.get("round") or "").strip()
+        where = f"rounds[{index}]" + (f" '{stage}'" if stage else "")
+        if not stage:
+            errors.append(f"{where}: 'round' is missing — it is the token a card writes as round=<value>")
+        elif not re.fullmatch(r"[A-Za-z0-9_-]+", stage):
+            errors.append(f"{where}: 'round' may only use letters, digits, '-' and '_'")
+        elif stage in seen:
+            errors.append(f"{where}: declared twice")
+        else:
+            seen.add(stage)
+        for key, kind in ROUND_KEYS.items():
+            if key not in entry:
+                if key in {"green", "red"}:
+                    errors.append(f"{where}: '{key}' is missing — a stage with one exit is a dead end")
+                elif key == "artifact":
+                    errors.append(f"{where}: 'artifact' is missing — say what this stage produces")
+                continue
+            if kind is str and not isinstance(entry[key], str):
+                errors.append(f"{where}: '{key}' must be a string")
+            elif kind is str and key in {"round", "artifact"} and not entry[key].strip():
+                errors.append(f"{where}: '{key}' is empty")
+        for exit_name in ("green", "red"):
+            exit_spec = entry.get(exit_name)
+            if exit_spec is None:
+                continue
+            if isinstance(exit_spec, str):
+                if not exit_spec.strip():
+                    errors.append(f"{where}: '{exit_name}' is empty")
+                continue
+            if not isinstance(exit_spec, dict):
+                errors.append(f"{where}: '{exit_name}' must be a name or an object with 'to'")
+                continue
+            for key in exit_spec:
+                if key not in {"to", "who"}:
+                    errors.append(f"{where}: unknown key '{key}' in '{exit_name}' — accepted: to, who")
+            if not str(exit_spec.get("to") or "").strip():
+                errors.append(f"{where}: '{exit_name}' has no 'to' — say where that verdict leads")
+            if "who" in exit_spec and not isinstance(exit_spec["who"], str):
+                errors.append(f"{where}: '{exit_name}.who' must be a string (free text)")
+        for key in entry:
+            if key not in ROUND_KEYS:
+                errors.append(f"{where}: unknown key '{key}' — accepted: "
+                              f"{', '.join(sorted(ROUND_KEYS))}")
+    return errors
+
+
 def card_round(body: str) -> str:
     """The ``round=<value>`` token in the first non-empty lines of the body, or ''."""
     for line in (body or "").splitlines()[:5]:
@@ -602,9 +684,11 @@ def check_round(name: str, card: dict[str, Any]) -> list[str]:
     refusal lists them. Nothing here decides which round comes next — that is the table's job
     and the orchestrator's judgement.
     """
-    table, errors = load_rounds(name)
+    errors = validate_rounds(name)
     if errors:
-        return [f"the round table is invalid, so round= cannot be checked: {errors[0]}"]
+        return [f"the round table is invalid, so round= cannot be checked — {len(errors)} "
+                f"problem(s), first: {errors[0]}. Run /crew rounds {name} check"]
+    table, _ = load_rounds(name)
     if not table:
         return []
     known = sorted(table["rounds"])
@@ -1621,10 +1705,24 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_return(crews, parts)
     if parts[0] == "rounds":
         if len(parts) < 2:
-            return "usage: /crew rounds <crew>"
+            return "usage: /crew rounds <crew> [check]"
         name = parts[1]
         if name not in crews:
             return f"crew '{name}' does not exist"
+        errors = validate_rounds(name)
+        checking = len(parts) > 2 and parts[2] == "check"
+        if errors:
+            head = (f"crew '{name}': rounds file INVALID — {len(errors)} problem(s):"
+                    if checking else f"crew '{name}': the round table is invalid, so round= "
+                                     f"cannot be checked. Run /crew rounds {name} check")
+            return head + "\n" + "\n".join(f"  - {e}" for e in errors)
+        if checking:
+            table, _ = load_rounds(name)
+            if not table:
+                return (f"crew '{name}': no round table at {rounds_path(name)} — this crew "
+                        f"behaves as if rounds did not exist. Not an error.")
+            return (f"crew '{name}': rounds file ok — {len(table['rounds'])} stage(s), round= "
+                    f"{'required' if table['require'] else 'optional'}")
         table, errors = load_rounds(name)
         if errors:
             return "REFUSED — " + errors[0]
