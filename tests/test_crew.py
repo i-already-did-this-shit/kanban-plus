@@ -1009,6 +1009,23 @@ class RulesTest(unittest.TestCase):
         self._board_db(skills='["gsd-agent-executor"]')
         self.assertEqual(self._claim(), [])
 
+    def test_batch_board_lists_every_card_and_its_verdict(self):
+        self._crew([self._rule()])
+        self._board_db(max_runtime_seconds=0)
+        out = crew.handle_command("rules pay test --board default")
+        self.assertIn("t_1", out)
+        self.assertIn("REFUSED: runtime-required", out)
+        self.assertIn("1 card(s) checked, 1 would be refused", out)
+
+    def test_batch_blocked_only_looks_at_blocked(self):
+        self._crew([self._rule()])
+        self._board_db(max_runtime_seconds=0)     # status ready
+        self.assertIn("0 card(s) checked", crew.handle_command("rules pay test --blocked"))
+
+    def test_batch_board_without_cards_says_zero(self):
+        self._crew([self._rule()])
+        self.assertIn("0 card(s) checked", crew.handle_command("rules pay test --board nope"))
+
     def test_test_accepts_a_real_card_from_the_board(self):
         """A card the author invented carries the author's blind spots; the board's does not."""
         self._crew([self._rule()])

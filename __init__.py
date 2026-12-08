@@ -772,6 +772,26 @@ def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
     return []
 
 
+def cards_in(board: str, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Every card on one board in these statuses, read-only — the input to a batch check."""
+    db = board_db(board)
+    if not db.exists():
+        return []
+    marks = ",".join("?" for _ in statuses)
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            rows = con.execute(
+                f"select * from tasks where status in ({marks}) order by id",
+                statuses).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    return [dict(r) for r in rows]
+
+
 def task_row(board: str, task_id: str) -> dict[str, Any]:
     """One card, read-only, from the board's database — what the claim payload does not carry."""
     db = board_db(board)
@@ -1345,7 +1365,34 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                 + "\n".join(f"  - {p}" for p in problems))
     if sub == "test":
         if len(parts) < 4:
-            return "usage: /crew rules test <crew> <card.json | t_xxx> [create|refuse]"
+            return ("usage: /crew rules test <crew> <card.json | t_xxx> [create|refuse]\n"
+                    "       /crew rules test <crew> --blocked\n"
+                    "       /crew rules test <crew> --board <slug>")
+        if parts[3] == "--blocked" or parts[3] == "--board":
+            if parts[3] == "--board":
+                if len(parts) < 5:
+                    return "usage: /crew rules test <crew> --board <slug>"
+                boards = [parts[4]]
+            else:
+                boards = list(crew.get("boards") or [])
+            statuses = ("blocked",) if parts[3] == "--blocked" else ("blocked", "ready", "todo")
+            out, refused = ["crew '%s' — cards in %s:" % (name, ", ".join(statuses))], 0
+            total = 0
+            for board in boards:
+                for row in cards_in(board, statuses):
+                    total += 1
+                    failures = evaluate_rules(name, crew, card_view(row=row, board=board), board)
+                    if not failures:
+                        out.append(f"  {row['id']}  {board}  ok")
+                        continue
+                    refused += 1
+                    ids = ", ".join(f["id"] for f in failures)
+                    out.append(f"  {row['id']}  {board}  REFUSED: {ids}")
+                    for failure in failures:
+                        for problem in failure.get("problems") or []:
+                            out.append(f"      - {problem}")
+            out.append(f"{total} card(s) checked, {refused} would be refused")
+            return "\n".join(out)
         target = parts[3]
         if target.startswith("t_"):
             # A real card beats a card the author invented: the invented one carries the author's
