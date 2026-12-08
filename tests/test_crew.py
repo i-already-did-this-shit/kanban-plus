@@ -694,12 +694,18 @@ class RulesTest(unittest.TestCase):
         self.assertIn("rule 'needs-workspace'", msg)
         self.assertIn("2 rule(s)", msg)
 
-    def test_the_first_line_of_the_refusal_names_the_first_rule(self):
-        self._crew([self._rule()])
+    def test_the_first_line_names_every_rule_that_fired(self):
+        """It arrives truncated on the other side: the ids have to be the visible part."""
+        self._crew([self._rule(),
+                    {"id": "needs-workspace", "scope": {"crew": "pay"},
+                     "assert": [{"arg": "workspace_path", "required": True}],
+                     "because": "x", "fix": "y"}])
         with self.assertRaises(PermissionError) as ctx:
             self._create(max_runtime_seconds=0)
-        body = str(ctx.exception).splitlines()[1]
-        self.assertTrue(body.startswith("rule "), body)
+        first = str(ctx.exception).splitlines()[1]
+        self.assertTrue(first.startswith("refused by rules: "), first)
+        self.assertIn("runtime-required", first)
+        self.assertIn("needs-workspace", first)
 
     # --- scoping
 
@@ -994,6 +1000,14 @@ class RulesTest(unittest.TestCase):
         with self.assertRaises(PermissionError) as ctx:
             self._create(skills=["gsd-agent-a", "outra"])
         self.assertIn("do not match", str(ctx.exception))
+
+    def test_skills_from_the_database_are_a_list_for_each(self):
+        """The claim path hands `skills` as the database's JSON text, not a list."""
+        self._crew([{"id": "skills-prefix", "scope": {"crew": "pay"},
+                     "assert": [{"arg": "skills", "each": {"matches": "^gsd-agent-"}}],
+                     "because": "x", "fix": "y"}])
+        self._board_db(skills='["gsd-agent-executor"]')
+        self.assertEqual(self._claim(), [])
 
     def test_test_accepts_a_real_card_from_the_board(self):
         """A card the author invented carries the author's blind spots; the board's does not."""

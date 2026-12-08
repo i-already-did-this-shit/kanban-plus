@@ -811,16 +811,19 @@ def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
     for error in errors:
         failures.append({"id": "(rules file)", "because": error, "fix": "fix the rules file",
                          "problems": [error]})
+    # Asserts and `external` see the SAME normalized card: in the claim path `skills` arrives as
+    # the database's JSON text, and a list assert tested against that text matches nothing.
+    normalized = card_contract(card)
     for rule in rules:
-        if not rule_matches(rule, card, crew_name):
+        if not rule_matches(rule, normalized, crew_name):
             continue
         problems: list[str] = []
         for spec in (rule.get("assert") or []):
             if isinstance(spec, dict):
-                problems += _assert_failures(spec, card, board)
+                problems += _assert_failures(spec, normalized, board)
         external = rule.get("external")
         if isinstance(external, dict):
-            problems += run_external(external, card_contract(card), board, crew_name)
+            problems += run_external(external, normalized, board, crew_name)
         if problems:
             failures.append({"id": str(rule.get("id") or "(no id)"),
                              "because": str(rule.get("because") or ""),
@@ -831,11 +834,12 @@ def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
 
 def format_failures(failures: list[dict[str, Any]], board: str) -> str:
     """The refusal body: starts with ``rule <id>:``, numbered, every failure at once."""
-    lines = []
+    # First line is the ids and nothing else: the reader on the other end sees a truncated
+    # message, and with four rules of because+fix the part that gets cut is exactly the list of
+    # what fired. It still says "refused", so the source is not mistaken for a premise or a slot.
+    lines = ["refused by rules: " + ", ".join(f["id"] for f in failures)]
     for index, failure in enumerate(failures):
         head = f"rule '{failure['id']}': " + (failure.get("because") or "refused")
-        # The first line carries no number: a claim's block reason has to START with `rule <id>:`,
-        # and that is what the person reading the board sees first.
         lines.append(head if index == 0 else f"{index + 1}. {head}")
         for problem in failure.get("problems") or []:
             lines.append(f"   - {problem}")
