@@ -1024,6 +1024,59 @@ class RulesTest(unittest.TestCase):
         self._board_db(skills='["gsd-agent-executor"]')
         self.assertEqual(self._claim(), [])
 
+    def _card_file(self, card):
+        path = Path(self.tmp.name) / ("card-%d.json" % len(os.listdir(self.tmp.name)))
+        path.write_text(json.dumps(card), encoding="utf-8")
+        return str(path)
+
+    def _rounds(self, require=True, **stages):
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        table = {"require_round": require,
+                 "rounds": [{"round": name, **spec} for name, spec in stages.items()]}
+        (home / "rounds.json").write_text(json.dumps(table), encoding="utf-8")
+
+    def test_unknown_round_is_refused_with_the_accepted_values(self):
+        self._crew([])
+        self._rounds(draft={"green": {"to": "editor", "who": "crewmate"}})
+        card = {"title": "x", "body": "round=review", "assignee": "exec", "board": "default"}
+        out = crew.handle_command("rules pay test " + self._card_file(card) + " refuse")
+        self.assertIn("round-known", out)
+        self.assertIn("accepted: draft", out)
+
+    def test_round_is_required_only_when_the_crew_says_so(self):
+        self._crew([])
+        card = {"title": "x", "body": "no round here", "assignee": "exec", "board": "default"}
+        path = self._card_file(card)
+        self._rounds(require=False, draft={})
+        self.assertIn("would be created", crew.handle_command("rules pay test " + path + " create"))
+        self._rounds(require=True, draft={})
+        self.assertIn("round-known", crew.handle_command("rules pay test " + path + " refuse"))
+
+    def test_a_crew_without_a_round_table_is_untouched(self):
+        self._crew([])
+        card = {"title": "x", "body": "no round here", "assignee": "exec", "board": "default"}
+        out = crew.handle_command("rules pay test " + self._card_file(card) + " create")
+        self.assertIn("would be created", out)
+
+    def test_completed_card_states_both_exits(self):
+        self._rounds(draft={"artifact": "post.md",
+                            "green": {"to": "editor", "who": "crewmate"},
+                            "red": {"to": "author"}})
+        text = crew.round_exits("pay", {"round": "draft"})
+        self.assertIn("round=draft", text)
+        self.assertIn("green → editor (crewmate)", text)
+        self.assertIn("red → author", text)
+        self.assertIn("artifact of this round: post.md", text)
+
+    def test_rounds_command_lists_the_table(self):
+        self._crew([])
+        self._rounds(draft={"artifact": "post.md", "green": {"to": "editor"}})
+        out = crew.handle_command("rounds pay")
+        self.assertIn("1 stage(s), round= required", out)
+        self.assertIn("draft", out)
+        self.assertIn("green → editor", out)
+
     def test_batch_board_lists_every_card_and_its_verdict(self):
         self._crew([self._rule()])
         self._board_db(max_runtime_seconds=0)

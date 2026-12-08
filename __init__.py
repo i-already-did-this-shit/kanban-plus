@@ -540,6 +540,7 @@ def card_view(args: Optional[dict] = None, row: Optional[dict] = None,
         card = dict(row)
         card["board"] = board
         card["kind"] = card_kind(str(card.get("body") or ""))
+        card["round"] = card_round(str(card.get("body") or ""))
         return card
     args = dict(args or {})
     card = {k: args.get(k) for k in ("board", "title", "body", "assignee", "created_by",
@@ -553,12 +554,68 @@ def card_view(args: Optional[dict] = None, row: Optional[dict] = None,
         card["workspace_kind"] = card.get("workspace_kind") or kind
         card["workspace_path"] = card.get("workspace_path") or path
     card["kind"] = card_kind(str(card.get("body") or ""))
+    card["round"] = card_round(str(card.get("body") or ""))
     return card
 
 
 CARD_FIELDS = ("id", "board", "title", "body", "assignee", "created_by", "status",
                "workspace_kind", "workspace_path", "branch_name", "skills",
-               "max_runtime_seconds", "kind")
+               "max_runtime_seconds", "kind", "round")
+
+
+def rounds_path(name: str) -> Path:
+    """The crew's round table: ``<crew home>/rounds.json`` — one place, like the rules."""
+    return crew_home(name) / "rounds.json"
+
+
+def load_rounds(name: str) -> tuple[dict[str, Any], list[str]]:
+    """The round table and the errors that stopped it loading. Read on every call."""
+    path = rounds_path(name)
+    if not path.exists():
+        return {}, []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {}, [f"{path}: {exc}"]
+    if not isinstance(data, dict) or not isinstance(data.get("rounds"), list):
+        return {}, [f"{path}: expected an object with a 'rounds' list"]
+    table: dict[str, Any] = {"require": bool(data.get("require_round")), "rounds": {}}
+    for entry in data["rounds"]:
+        if isinstance(entry, dict) and str(entry.get("round") or "").strip():
+            table["rounds"][str(entry["round"]).strip()] = entry
+    return table, []
+
+
+def card_round(body: str) -> str:
+    """The ``round=<value>`` token in the first non-empty lines of the body, or ''."""
+    for line in (body or "").splitlines()[:5]:
+        for token in line.replace("·", " ").split():
+            if token.startswith("round="):
+                return token[len("round="):].strip()
+    return ""
+
+
+def check_round(name: str, card: dict[str, Any]) -> list[str]:
+    """Is the card's round a known one, and present when the crew demands it?
+
+    The vocabulary is the crew's, not the plugin's: the table names the rounds, and the
+    refusal lists them. Nothing here decides which round comes next — that is the table's job
+    and the orchestrator's judgement.
+    """
+    table, errors = load_rounds(name)
+    if errors:
+        return [f"the round table is invalid, so round= cannot be checked: {errors[0]}"]
+    if not table:
+        return []
+    known = sorted(table["rounds"])
+    value = str(card.get("round") or "")
+    if not value:
+        return ([f"round is missing — this crew declares its rounds; accepted: "
+                 f"{', '.join(known)}"] if table["require"] else [])
+    if value not in table["rounds"]:
+        return [f"round '{value}' is not one of this crew's rounds — accepted: "
+                f"{', '.join(known)}"]
+    return []
 
 
 def card_contract(card: dict[str, Any]) -> dict[str, Any]:
@@ -571,6 +628,7 @@ def card_contract(card: dict[str, Any]) -> dict[str, Any]:
     """
     out: dict[str, Any] = {name: card.get(name) for name in CARD_FIELDS}
     out["kind"] = str(card.get("kind") or card_kind(str(card.get("body") or "")))
+    out["round"] = str(card.get("round") or card_round(str(card.get("body") or "")))
     skills = out.get("skills")
     if isinstance(skills, str):
         try:
@@ -1091,7 +1149,7 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
 
     card = card_view(args)
     card["created_by"] = caller
-    failures = evaluate_rules(crew_name, crew, card, board)
+    failures = card_failures(crew_name, crew, card, board)
     if failures:
         raise PermissionError(
             f"refused on board '{board}' — {len(failures)} rule(s):\n"
@@ -1156,7 +1214,8 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
             # The card arrived as the crew allows; the crew's own rules get the last word, and
             # here they are evaluated against what the card ACTUALLY carries in the database,
             # because this hook is handed only the id.
-            failures = evaluate_rules(crew_name, crew, card_view(row=row, board=board), board)
+            card_now = card_view(row=row, board=board)
+            failures = card_failures(crew_name, crew, card_now, board)
             if failures:
                 block_and_tell(board, task_id, format_failures(failures, board),
                                f"block of {task_id} on board {board} (rules)")
@@ -1172,6 +1231,56 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
                       f"profile '{who or '(unknown)'}' is not a member of it.",
                       f"assign a member of '{crew_name}' and reclaim the card.")
     block_and_tell(board, task_id, str(reason), f"block of {task_id} on board {board}")
+
+
+def card_failures(name: str, crew: dict[str, Any], card: dict[str, Any],
+                  board: str) -> list[dict[str, Any]]:
+    """Everything that refuses this card, in one place: the crew's rules and the round check.
+
+    Every seam calls this — create, claim, dry-run and batch — so a card is judged by the same
+    code wherever it is measured.
+    """
+    failures = evaluate_rules(name, crew, card, board)
+    round_problems = check_round(name, card)
+    if round_problems:
+        failures.insert(0, {"id": "round-known",
+                            "because": "the round names the artifact this card produces and the "
+                                       "two ways out of it",
+                            "fix": "write round=<value> in the body, using a value this crew "
+                                   "declared in its round table",
+                            "problems": round_problems})
+    return failures
+
+
+def round_exits(name: str, card: dict[str, Any]) -> str:
+    """Both ways out of this round, as the crew declared them — the map, not the decision.
+
+    The plugin never reads the artifact and never guesses the verdict: it says which round this
+    was, what it was supposed to produce, and where each verdict leads.
+    """
+    table, _ = load_rounds(name)
+    value = str(card.get("round") or "")
+    if not table or not value or value not in table["rounds"]:
+        return ""
+    entry = table["rounds"][value]
+
+    def who(exit_spec: Any) -> str:
+        # Deliberately untyped: the plugin does not know what a profile, a flow or an owner is,
+        # and must not learn. Whatever the crew writes here is printed back to the agent.
+        if isinstance(exit_spec, str):
+            return exit_spec
+        if not isinstance(exit_spec, dict) or not exit_spec.get("to"):
+            return "nothing declared"
+        kind = str(exit_spec.get("who") or "").strip()
+        return f"{exit_spec['to']} ({kind})" if kind else str(exit_spec["to"])
+
+    lines = [f"round={value} · green → {who(entry.get('green'))} · "
+             f"red → {who(entry.get('red'))}"]
+    if entry.get("artifact"):
+        lines.append(f"artifact of this round: {entry['artifact']}")
+    if entry.get("because"):
+        lines.append(str(entry["because"]))
+    return "\n".join(lines)
 
 
 def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
@@ -1192,6 +1301,13 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
     if match is None:
         return
     crew_name, crew = match
+    # Before any return logic: a finished card says which round it was and where each verdict
+    # leads. The plugin gives the map; reading the artifact and choosing the exit stays human.
+    note = round_exits(crew_name, card_view(row=task_row(board, task_id), board=board))
+    if note:
+        _run_kanban([_hermes_bin(), "kanban", "--board", board, "comment", task_id,
+                     "--author", "kanban-plus", "--max-len", "2000", note],
+                    f"round note on {task_id}")
     mode, to = return_target(crew)
     if mode != "card" or not to:
         return
@@ -1403,7 +1519,7 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             for board in boards:
                 for row in cards_in(board, statuses):
                     total += 1
-                    failures = evaluate_rules(name, crew, card_view(row=row, board=board), board)
+                    failures = card_failures(name, crew, card_view(row=row, board=board), board)
                     if not failures:
                         out.append(f"  {row['id']}  ok" if summary
                                    else f"  {row['id']}  {board}  ok")
@@ -1439,7 +1555,7 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                 return f"cannot read {target}: {exc}"
             board = str(card.get("board") or next(iter(crew.get("boards") or []), DEFAULT_BOARD))
             card = card_view(args=card)
-        failures = evaluate_rules(name, crew, card, board)
+        failures = card_failures(name, crew, card, board)
         expected = parts[4].strip().lower() if len(parts) > 4 else ""
         verdict = ("refuse" if failures else "create")
         if expected in {"create", "refuse"} and expected != verdict:
@@ -1503,6 +1619,31 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_can(crews, parts)
     if parts[0] == "return":
         return _cmd_return(crews, parts)
+    if parts[0] == "rounds":
+        if len(parts) < 2:
+            return "usage: /crew rounds <crew>"
+        name = parts[1]
+        if name not in crews:
+            return f"crew '{name}' does not exist"
+        table, errors = load_rounds(name)
+        if errors:
+            return "REFUSED — " + errors[0]
+        if not table:
+            return (f"crew '{name}': no round table. This crew behaves as if rounds did not "
+                    f"exist.\nWrite {rounds_path(name)} to declare stages.")
+        head = (f"crew '{name}': {len(table['rounds'])} stage(s), round= "
+                + ("required" if table["require"] else "optional"))
+        lines = [head]
+        for stage, entry in table["rounds"].items():
+            green = entry.get("green")
+            red = entry.get("red")
+            fmt = lambda x: (x if isinstance(x, str) else
+                             (f"{x.get('to')}" + (f" ({x['who']})" if x.get("who") else "")
+                              if isinstance(x, dict) and x.get("to") else "nothing declared"))
+            lines.append(f"  {stage:<16} {entry.get('artifact') or '—':<14} "
+                         f"green → {fmt(green):<32} red → {fmt(red)}")
+        return "\n".join(lines)
+
     if parts[0] == "rules":
         return _cmd_rules(crews, parts)
     if parts[0] == "workers":
