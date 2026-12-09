@@ -832,7 +832,8 @@ class RulesTest(unittest.TestCase):
 
         applied = crew.update_status(apply=True, directory=install)
         self.assertIn("updated:", applied)
-        self.assertIn("restart the processes", applied)
+        self.assertIn("--force --enable", applied)
+        self.assertIn("every message keeps the old revision", applied)
         self.assertIn("up to date", crew.update_status(directory=install))
 
     def test_update_refuses_to_pull_over_local_changes(self):
@@ -842,6 +843,15 @@ class RulesTest(unittest.TestCase):
         crew.update_status(directory=base)          # no origin: says so, changes nothing
         out = crew.update_status(apply=True, directory=base)
         self.assertIn("no 'origin' remote", out)
+
+    def test_revision_note_flags_a_process_older_than_the_checkout(self):
+        """A plugin update moves files; a live gateway keeps the module it imported."""
+        self.assertEqual(crew.revision_note("abc1234", "abc1234"), "revision: abc1234")
+        self.assertEqual(crew.revision_note("abc1234", ""), "revision: abc1234")
+        stale = crew.revision_note("abc1234", "def5678")
+        self.assertIn("abc1234 (running)", stale)
+        self.assertIn("on disk: def5678", stale)
+        self.assertIn("--force --enable", stale)
 
     def test_update_names_the_way_out_when_the_upstream_rewrote_history(self):
         import subprocess as sp

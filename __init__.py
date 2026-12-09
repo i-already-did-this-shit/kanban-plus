@@ -412,8 +412,9 @@ def doctor() -> str:
     except OSError:
         lines.append(f"store:    {store} missing or unreadable (no crews can be enforced)")
 
-    lines.append(f"revision: {PLUGIN_REV} at {plugin_dir()}"
-                 + ("" if _git(["rev-parse", "--git-dir"], plugin_dir())[0] == 0
+    code, disk = _git(["rev-parse", "--short", "HEAD"], plugin_dir())
+    lines.append(revision_note(PLUGIN_REV, disk if code == 0 else "")
+                 + ("" if code == 0
                     else "  (not a git checkout: /crew update cannot pull it)"))
     lines.append("profiles:")
     verdicts = [install_state(p) for p in all_profile_names()]
@@ -1470,6 +1471,19 @@ ROUNDS (optional, per crew)
 """
 
 
+def revision_note(running: str, on_disk: str) -> str:
+    """The revision in this process against the one on disk.
+
+    A plugin update moves the checkout; it does not rewire a live gateway, which keeps serving
+    the module it imported. Comparing the two turns "why is my fix not here?" into one line.
+    """
+    if not on_disk or running == on_disk:
+        return f"revision: {running}"
+    return (f"revision: {running} (running) · on disk: {on_disk} — this process still has the "
+            f"old module. Re-enable it to rewire: `hermes plugins install <url> --force "
+            f"--enable`, or restart the gateway.")
+
+
 def plugin_dir() -> Path:
     """Where the running plugin actually lives — the symlink resolved."""
     return Path(__file__).resolve().parent
@@ -1536,8 +1550,11 @@ def update_status(apply: bool = False, directory: Optional[Path] = None) -> str:
                 f"would drop local commits.")
     _, now = _git(["rev-parse", "--short", "HEAD"], home)
     return (f"{head}\n  updated: {local} → {now} ({behind} commit(s)).\n"
-            f"  restart the processes that load the plugin for the new module to take effect —\n"
-            f"  a running session keeps the old one, and its messages carry the old revision.")
+            f"  The files are current; a running process is not. `hermes plugins update` moves "
+            f"the checkout\n  without rewiring a live gateway, so re-enable it to load the new "
+            f"module:\n"
+            f"    hermes plugins install <url> --force --enable   (or restart the gateway)\n"
+            f"  Until then, every message keeps the old revision — which is how you can tell.")
 
 
 def files_state(name: str, crew: dict[str, Any]) -> str:
