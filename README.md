@@ -37,24 +37,18 @@ guard, the dispatcher's for the claim block, the worker's for the return card.
 
 ## Usage
 
+`/crew help` is the command surface, with what each verb takes; these are the ones you will use
+most:
+
 ```
-/crew list                          crews, with plugin coverage
-/crew board <slug>                  who works on this board
-/crew find <text>                   search boards, answered in slugs
 /crew new payments
 /crew profiles payments planner,worker
 /crew boards payments default,matt
 /crew can payments planner worker   # planner may call worker, in this crew only
-/crew can payments planner -        # clear the edge
 /crew return payments card reviewer # a finished card files a return card for reviewer
-/crew return payments off
-/crew rm payments
-/crew rules payments check           # is the crew's rules file valid?
-/crew rules payments test t_abc123   # what would the rules say about this real card?
-/crew rules payments test --blocked  # the whole backlog at once (--board <slug> too)
-/crew rules payments test --blocked --summary
-/crew rounds payments [check]        # the crew's stage table
-/crew doctor                         # per-profile install and coverage
+/crew rules payments check          # is the crew's rules file valid?
+/crew rules payments test t_abc123  # what would the rules say about this real card?
+/crew doctor                        # per-profile install and coverage
 ```
 
 ## The store
@@ -72,8 +66,11 @@ guard, the dispatcher's for the claim block, the worker's for the return card.
 
 Rules belong to the **crew**, never to the profile: the same profile can be a lead in one crew and
 a leaf in another. `can_call` absent means free (as before); present, it is a strict allowlist — a
-caller that is not named can call nobody. A board belongs to **one** crew; a board no crew claimed
-stays free.
+caller that is not named can call nobody. A board belongs to **one** crew.
+
+A board that belongs to no crew is **inert**: a card can be created on it (that path has no crew
+to consult) and is blocked at the claim, so nothing ever runs unattended. Assign the board to a
+crew to make it take work.
 
 ## Also enforced
 
@@ -100,15 +97,13 @@ refused by rules: kind-required, header-fields
    fix: <fix>
 ```
 
-Vocabulary: `kind` (token in the first five lines), `assert` (`required`, `gte`, `lte`,
-`matches`, `each: nonempty|matches`, `count: running_by_assignee`), `body` (`contains`, `regex`,
-`where: first-line-block`), `external`, `scope` (`crew`, `creator`, `assignee`, `when.kind`),
-`because`, `fix`. Every failure `id` is the first line, because that is the part a truncated
-reader still sees.
+Vocabulary, file shape and every field name live in **one** place: `/crew rules help` inside a
+session. This page states the concept; that page is the reference, and it is read from the same
+code that evaluates the rules, so it cannot drift from them.
 
-Two checks are built in, not rule vocabulary: a card whose `created_by` is neither a crew member
-nor `user` is refused (`creator-known`) — a machine was never refusable and cannot be assumed to
-follow the contract — and the round token below.
+Two checks are built into the plugin and are not rule vocabulary: a card whose `created_by` is
+neither a crew member nor `user` is refused (`creator-known`) — a machine was never refusable and
+cannot be assumed to follow the contract — and the round token below.
 
 ## Rounds
 
@@ -141,16 +136,26 @@ The payload is the card contract — `id`, `board`, `title`, `body`, `assignee`,
   a workspace path), so a check that measures those fields has to know which door it stands in.
   The plugin never simulates one seam in the other.
 
+## Porting to another harness
+
+The three enforcement points above are the portable core: `guard_tool_call` (1),
+`block_violating_claim` (2), `hand_answer_back` (3). All three take `(board, card|task_id,
+caller|assignee)` and read the same two things — `crews.json` and `<crew home>/{rules.json,
+rounds.json}` — and nothing else.
+
+What is Hermes-specific, and the only parts to replace: hook registration (`register`), the
+`/crew` command surface, and the calls that read or block a card (`hermes kanban ...`). The
+evaluation, the store and the refusal format come along unchanged.
+
 ## Known limits
 
 - A dashboard click is blocked at the claim, not at the click: preventing the click needs core
   changes.
 - If the caller profile cannot be resolved, `can_call` is not applied and a warning is logged —
   failing closed there would block all work.
-- Boards outside any crew are not watched, by design.
 
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v     # 116 tests, no Hermes needed
+python3 -m unittest discover -s tests -v     # no Hermes needed
 ```
