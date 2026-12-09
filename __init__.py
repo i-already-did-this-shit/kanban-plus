@@ -412,6 +412,9 @@ def doctor() -> str:
     except OSError:
         lines.append(f"store:    {store} missing or unreadable (no crews can be enforced)")
 
+    lines.append(f"revision: {PLUGIN_REV} at {plugin_dir()}"
+                 + ("" if _git(["rev-parse", "--git-dir"], plugin_dir())[0] == 0
+                    else "  (not a git checkout: /crew update cannot pull it)"))
     lines.append("profiles:")
     verdicts = [install_state(p) for p in all_profile_names()]
     for state in verdicts:
@@ -1467,6 +1470,70 @@ ROUNDS (optional, per crew)
 """
 
 
+def plugin_dir() -> Path:
+    """Where the running plugin actually lives — the symlink resolved."""
+    return Path(__file__).resolve().parent
+
+
+def _git(args: list[str], directory: Path) -> tuple[int, str]:
+    try:
+        done = subprocess.run(["git", *args], cwd=str(directory), capture_output=True,
+                              text=True, timeout=20)
+        return done.returncode, (done.stdout or done.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+
+
+def update_status(apply: bool = False, directory: Optional[Path] = None) -> str:
+    """Compare the installed checkout with its origin, and pull it when asked.
+
+    Reading the code here would be a lie the moment it changes; the revision plus the distance
+    from origin is what a person can act on. The plugin touches the network only in this
+    function, and only when someone runs `/crew update` — never on a card.
+    """
+    home = directory or plugin_dir()
+    if _git(["rev-parse", "--git-dir"], home)[0] != 0:
+        return (f"{home} is not a git checkout, so it cannot be compared or pulled.\n"
+                f"  update it the way it was installed: hermes plugins update <name>")
+    _, branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], home)
+    _, local = _git(["rev-parse", "--short", "HEAD"], home)
+    code, origin = _git(["remote", "get-url", "origin"], home)
+    if code != 0:
+        return (f"kanban-plus {local} on {branch} — no 'origin' remote, so there is nothing to "
+                f"compare against.")
+    code, listing = _git(["ls-remote", "origin", f"refs/heads/{branch}"], home)
+    if code != 0:
+        return (f"kanban-plus {local} on {branch}\n  cannot reach origin ({origin}): "
+                f"{listing}\n  nothing was changed.")
+    remote_sha = listing.split()[0] if listing else ""
+    if not remote_sha:
+        return f"kanban-plus {local} on {branch} — origin has no branch '{branch}'"
+    _git(["fetch", "--quiet", "origin", branch], home)
+    _, count = _git(["rev-list", "--count", f"HEAD..origin/{branch}"], home)
+    behind = int(count) if count.isdigit() else 0
+    head = f"kanban-plus {local} on {branch}  ({origin})"
+    if behind == 0:
+        return head + "\n  up to date."
+    _, log = _git(["log", "--oneline", "--no-decorate", f"HEAD..origin/{branch}"], home)
+    newest = "\n".join("    " + line for line in log.splitlines()[:15])
+    if not apply:
+        return (f"{head}\n  behind by {behind} commit(s):\n{newest}\n"
+                f"  apply with: /crew update apply")
+    _, dirty = _git(["status", "--porcelain"], home)
+    if dirty.strip():
+        return (f"{head}\n  REFUSED: the checkout has local changes — a pull would mix them with\n"
+                f"  incoming work. Commit or discard first:\n"
+                + "\n".join("    " + line for line in dirty.splitlines()[:10]))
+    code, pulled = _git(["pull", "--ff-only", "origin", branch], home)
+    if code != 0:
+        return (f"{head}\n  REFUSED: not a fast-forward — local history diverged from origin.\n"
+                f"  {pulled}")
+    _, now = _git(["rev-parse", "--short", "HEAD"], home)
+    return (f"{head}\n  updated: {local} → {now} ({behind} commit(s)).\n"
+            f"  restart the processes that load the plugin for the new module to take effect —\n"
+            f"  a running session keeps the old one, and its messages carry the old revision.")
+
+
 def files_state(name: str, crew: dict[str, Any]) -> str:
     """One line on the state of the crew's own files, appended to what the plugin says.
 
@@ -1637,6 +1704,7 @@ COMMANDS
   /crew rules <name> [help|init|check|test ...]     the card contract — see /crew rules help
   /crew rounds <name> [check]                       the stage table
   /crew doctor                        install per profile, coverage, inert boards
+  /crew update [apply]                is this checkout behind origin? `apply` pulls it
   /crew rm <name>
 
 EVERY CREWMATE NEEDS THE PLUGIN
@@ -1661,6 +1729,7 @@ USAGE = (
     "  /crew rounds <name> [check]         the crew's stage table\n"
     "  /crew help                          what a crew is, and what is enforced where\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
+    "  /crew update [apply]                is this checkout behind origin? `apply` pulls it\n"
     "  /crew rm <name>"
 )
 
@@ -1678,6 +1747,7 @@ VERB_USAGE = {
     "rules": "/crew rules <crew> [check | test t_<id> [--seam create|claim]]  ·  /crew rules help",
     "rounds": "/crew rounds <crew> [check]  ·  /crew rounds help",
     "doctor": "/crew doctor",
+    "update": "/crew update [apply]                 ·  is the checkout behind origin?",
     "rm": "/crew rm <crew>",
     "help": "/crew help",
 }
@@ -1987,6 +2057,9 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         if len(parts) < 3:
             return wrong("workers", "which crew, and who executes?")
         return _cmd_workers(crews, parts[1], parts[2])
+    if parts[0] in {"update", "upgrade"}:
+        return update_status(apply=len(parts) > 1 and parts[1] in {"apply", "now", "do"})
+
     if parts[0] == "doctor":
         return doctor()
 

@@ -796,6 +796,57 @@ class RulesTest(unittest.TestCase):
         self.assertIn("claim", crew.run_external(spec, card, "default", "pay", "claim")[0])
         self.assertIn("create", crew.run_external(spec, card, "default", "pay", "create")[0])
 
+    def test_update_reports_behind_and_applies_a_fast_forward(self):
+        """A real checkout against a real (local, file://) origin — no network."""
+        import subprocess as sp
+        base = Path(self.tmp.name)
+
+        def git(*args, cwd):
+            return sp.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                          env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+
+        origin = base / "origin.git"
+        sp.run(["git", "init", "--bare", "-q", str(origin)], capture_output=True)
+        first = base / "first"
+        git("clone", "-q", str(origin), str(first), cwd=base)
+        (first / "a.txt").write_text("1")
+        git("add", "a.txt", cwd=first)
+        git("commit", "-qm", "first", cwd=first)
+        branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=first).stdout.strip()
+        git("push", "-q", "origin", branch, cwd=first)
+
+        install = base / "install"
+        git("clone", "-q", str(origin), str(install), cwd=base)
+        self.assertIn("up to date", crew.update_status(directory=install))
+
+        (first / "b.txt").write_text("2")
+        git("add", "b.txt", cwd=first)
+        git("commit", "-qm", "second commit", cwd=first)
+        git("push", "-q", "origin", branch, cwd=first)
+
+        behind = crew.update_status(directory=install)
+        self.assertIn("behind by 1 commit", behind)
+        self.assertIn("second commit", behind)
+        self.assertIn("/crew update apply", behind)
+
+        applied = crew.update_status(apply=True, directory=install)
+        self.assertIn("updated:", applied)
+        self.assertIn("restart the processes", applied)
+        self.assertIn("up to date", crew.update_status(directory=install))
+
+    def test_update_refuses_to_pull_over_local_changes(self):
+        import subprocess as sp
+        base = Path(self.tmp.name)
+        sp.run(["git", "init", "-q", str(base)], capture_output=True)
+        crew.update_status(directory=base)          # no origin: says so, changes nothing
+        out = crew.update_status(apply=True, directory=base)
+        self.assertIn("no 'origin' remote", out)
+
+    def test_update_says_when_the_install_is_not_a_checkout(self):
+        out = crew.update_status(directory=Path(self.tmp.name) / "nothing")
+        self.assertIn("not a git checkout", out)
+
     def test_files_state_line_says_whether_the_crew_files_are_valid(self):
         self._crew([self._rule()])
         self._rounds(draft={})
