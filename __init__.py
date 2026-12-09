@@ -1395,6 +1395,77 @@ def _plugin_rev() -> str:
 PLUGIN_REV = _plugin_rev()
 
 
+RULES_HELP = """\
+CARD RULES — how to write one that actually fires
+
+WHERE
+  <HERMES_REAL_HOME>/kanban/crews/<crew>/rules.json   (this plugin never reads another path)
+
+SHAPE
+  {"rules": [
+     {"id": "no-git-add-dot",                       // unique; it is what the refusal lists first
+      "scope": {"crew": "gsd-crew",                 // crew  — every card of the crew
+                "creator": "gsd-orchestrator",      // creator — only cards this profile created
+                "assignee": "gsd-phase-executor"},  // assignee — only cards for this profile
+      "when": {"kind": "phase-round"},              // only cards whose body declares kind=
+      "assert": [ ... ],                            // all of them must hold
+      "external": {"cmd": "./lint.sh", "timeout_seconds": 5, "cwd": "crew_home"},
+      "because": "why this rule exists",            // shown to the agent
+      "fix": "what to write instead"}]}             // shown to the agent
+
+  scope fields combine as AND. `scope` and `when` absent means the rule applies to the crew.
+  creator/assignee must be members of the crew (check refuses otherwise).
+
+ASSERTS — every one of these is "the card must satisfy this"
+
+  {"arg": "<field>", "required": true}                  field must be present and non-empty
+  {"arg": "<field>", "gte": 600}                        number must be >= 600
+  {"arg": "<field>", "lte": 7200}                       number must be <= 7200
+  {"arg": "<field>", "matches": "^agent-"}              string must match the regex (re.search)
+  {"arg": "skills", "each": "nonempty"}                 every list entry non-empty
+  {"arg": "skills", "each": {"matches": "^gsd-agent-"}} every list entry matches
+
+  {"body": "contains", "text": "aceite="}               the body MUST contain this text
+  {"body": "not_contains", "text": "git add ."}         the body MUST NOT contain this text
+  {"body": "regex", "pattern": "^kind=(plan|fix)",      the body must match;
+   "where": "first-line-block"}                         "anywhere" (default) or the first non-empty line
+
+  {"count": "running_by_assignee", "lt": 2}             cards in running+ready for this assignee
+
+  Fields you can name in "arg": id, board, title, body, assignee, created_by, status,
+  workspace_kind, workspace_path, branch_name, skills, max_runtime_seconds, kind, round.
+
+EXTERNAL — your own script, for what the vocabulary cannot say
+  stdin: the card as JSON, plus "seam": "create" or "claim"
+         (the claim hands a shape core has rewritten: branch_name wt/<id>, the worktree path)
+  stdout: the refusal text. exit != 0, a timeout or a launch error all refuse.
+  cmd resolves inside the crew home; cwd is "crew_home" (default) or "board_workdir".
+
+THE FOUR WAYS A RULE LIES TO YOU — all of them measured
+  1. contains vs not_contains: `contains` REQUIRES the text. A prohibition written with
+     `contains` demands the forbidden string and fires on nothing.
+  2. A body assert with no "text"/"pattern", or an unknown key: it cannot fire. check says so.
+  3. A POSIX class like [[:space:]]: Python re reads it as a character set, not as a space.
+     Use \\s.
+  4. `when: {kind: x}` protects only cards that declare kind= — keep a rule that requires it.
+
+TEST BEFORE TRUSTING IT
+  /crew rules <crew> check                     the file, field by field
+  /crew rules <crew> test t_<id>               what the rules say about a REAL card
+  /crew rules <crew> test t_<id> --seam claim  the same, with the shape the claim hands over
+  /crew rules <crew> test --blocked --summary  the whole backlog at once
+  A rule proved only with a card you wrote yourself proves what you already believe.
+
+ROUNDS (optional, per crew)
+  <crew home>/rounds.json: {"require_round": true,
+    "rounds": [{"round": "draft", "artifact": "post.md",
+                "green": {"to": "editor", "who": "crewmate"},
+                "red":   {"to": "author", "who": "crewmate"}}]}
+  A card writes round=<value> in its body. On completion the card gets a comment with both
+  exits and the artifact. /crew rounds <crew> check  validates the table.
+"""
+
+
 def files_state(name: str, crew: dict[str, Any]) -> str:
     """One line on the state of the crew's own files, appended to what the plugin says.
 
@@ -1612,41 +1683,6 @@ def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -
     return f"crew '{name}': boards = {items}{note}"
 
 
-RULES_HELP = """\
-/crew rules <crew>            mostra o que esta carregado, na ordem
-/crew rules <crew> check      valida o arquivo
-/crew rules <crew> test <f>   dry-run com um card em JSON
-/crew rules <crew> init       cria um arquivo inicial com as tres regras basicas
-
-ARQUIVO (um lugar so, derivado): <data home>/kanban/crews/<slug>/rules.json
-
-{ "rules": [ { "id": "<nome curto>", "scope": {...}, "when": {...},
-               "assert": [ ... ], "external": {...},
-               "because": "<por que existe>", "fix": "<o que escrever>" } ] }
-
-scope  filtra A QUEM se aplica:   crew, creator, assignee, board
-when   filtra O CARD:             kind (token kind= nas 5 primeiras linhas), workspace_kind
-
-assert (o que precisa ser verdade):
-  {"arg": "max_runtime_seconds", "required": true}
-  {"arg": "max_runtime_seconds", "gte": 600}          (lte tambem)
-  {"arg": "branch_name", "matches": "^agent-"}
-  {"arg": "skills", "each": "nonempty"}
-  {"body": "contains", "text": "aceite="}
-  {"body": "regex", "pattern": "^kind=(plan|fix)", "where": "first-line-block|anywhere"}
-  {"count": "running_by_assignee", "lt": 2}
-
-external (o check proprio da crew, roda a cada card):
-  {"cmd": "./lint.sh", "timeout_seconds": 5, "cwd": "crew_home|board_workdir"}
-  cmd tem de resolver DENTRO do home da crew; stdin = card em JSON; stdout = corpo da
-  recusa; exit != 0, timeout ou erro de execucao recusam.
-
-Regras do motor: pattern e Python re (use \\s, nunca [[:space:]]); first-line-block e a
-primeira linha NAO VAZIA; todas as falhas aparecem juntas, numeradas; assertiva desconhecida
-recusa em voz alta; arquivo invalido recusa todo card da crew ate ser corrigido.
-"""
-
-
 def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
     """`/crew rules <crew> [help | init | check | test <card.json> [create|refuse]]`."""
     if len(parts) < 2:
@@ -1814,6 +1850,10 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_can(crews, parts)
     if parts[0] == "return":
         return _cmd_return(crews, parts)
+    if parts[0] in {"help", "?"} or (parts[0] == "rules" and len(parts) > 1
+                                     and parts[1] in {"help", "?"}):
+        return RULES_HELP
+
     if parts[0] == "rounds":
         if len(parts) < 2:
             return "usage: /crew rounds <crew> [check]"

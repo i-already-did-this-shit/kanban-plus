@@ -986,6 +986,13 @@ class RulesTest(unittest.TestCase):
         self.assertIn("POSIX character class", msg)
         self.assertIn("/crew rules pay check", msg)
 
+    def test_rules_help_documents_the_vocabulary_and_the_traps(self):
+        out = crew.handle_command("rules help")
+        for token in ("not_contains", "first-line-block", "running_by_assignee",
+                      "seam", "--seam claim", "POSIX", "rounds.json"):
+            self.assertIn(token, out)
+        self.assertIn("RULES", crew.handle_command("help"))
+
     def test_not_contains_forbids_what_contains_requires(self):
         """`contains` demands the text; a prohibition written with it demands the forbidden thing."""
         self._crew([{"id": "no-dot", "scope": {"crew": "pay"},
