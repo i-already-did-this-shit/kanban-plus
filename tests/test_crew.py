@@ -796,6 +796,38 @@ class RulesTest(unittest.TestCase):
         self.assertIn("claim", crew.run_external(spec, card, "default", "pay", "claim")[0])
         self.assertIn("create", crew.run_external(spec, card, "default", "pay", "create")[0])
 
+    def test_claim_blocks_when_the_worker_cannot_load_the_plugin(self):
+        """A real profile without the plugin runs the card and loses its findings."""
+        self._crew([])
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"], "workers": ["exec"]}})
+        crew.home_of("exec").mkdir(parents=True, exist_ok=True)
+        self._board_db(created_by="exec")
+        joined = " ".join(" ".join(c) for c in self._claim())
+        self.assertIn("does not carry kanban-plus", joined)
+        self.assertIn("plugins enable kanban-plus", joined)
+
+    def test_warnings_name_states_that_look_like_protection_and_are_not(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"], "workers": []}})
+        joined = " ".join(crew.crew_warnings("pay", crew.load()["pay"]))
+        self.assertIn("no card contract", joined)
+        self.assertIn("no member executes cards", joined)
+
+        self._crew([{"id": "only-creator", "scope": {"crew": "pay", "creator": "lead"},
+                     "assert": [{"arg": "max_runtime_seconds", "gte": 600}],
+                     "because": "x"}])
+        crew.save({**{k: v for k, v in crew.load().items()},
+                   "pay": {**crew.load()["pay"], "workers": ["exec"]}})
+        joined = " ".join(crew.crew_warnings("pay", crew.load()["pay"]))
+        self.assertIn("scoped by creator", joined)
+        self.assertIn("without a fix", joined)
+
+    def test_recent_measures_a_rules_file_against_real_cards(self):
+        self._crew([self._rule()])
+        self._board_db(max_runtime_seconds=0)
+        out = crew.handle_command("rules pay test --recent 5")
+        self.assertIn("1 card(s), 1 would be refused", out)
+        self.assertIn("t_1", out)
+
     def test_update_reports_behind_and_applies_a_fast_forward(self):
         """A real checkout against a real (local, file://) origin — no network."""
         import subprocess as sp

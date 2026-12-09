@@ -321,6 +321,10 @@ def crew_workers(crew: dict[str, Any]) -> list[str]:
     be routed to by nobody. That knowledge then lives in the crew instead of in the lead's SOUL,
     which is the whole point: an agent must be stopped mechanically, not by having read the rules.
     """
+    if "workers" in crew:
+        # An EMPTY list is a decision ("nobody executes now"), not an absence: a crew paused this
+        # way must block every card, which is the safe reading of a pause.
+        return list(crew.get("workers") or [])
     workers = crew.get("workers")
     if isinstance(workers, list) and workers:
         return [str(w) for w in workers]
@@ -435,8 +439,12 @@ def doctor() -> str:
         for name, crew in sorted(crews.items()):
             missing = coverage(crew)
             lines.append(f"  {name:20s} {len(crew.get('profiles') or [])} members, "
-                         f"{len(missing)} without the plugin"
-                         + (f": {', '.join(missing)}" if missing else ""))
+                         f"{len(missing)} without the plugin")
+            for warning in crew_warnings(name, crew):
+                lines.append(f"    note: {warning}")
+            if missing:
+                lines.append(f"    note: without the plugin (their hooks cannot run): "
+                             f"{', '.join(missing)}")
             if rules_path(name, crew):
                 problems = check_rules_file(name, crew)
                 lines.append(f"  {'':20s} rules: " + (str(len(problems)) + " problem(s)"
@@ -957,7 +965,8 @@ def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
     return []
 
 
-def cards_in(board: str, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
+def cards_in(board: str, statuses: tuple[str, ...], limit: Optional[int] = None,
+             newest_first: bool = False) -> list[dict[str, Any]]:
     """Every card on one board in these statuses, read-only — the input to a batch check."""
     db = board_db(board)
     if not db.exists():
@@ -967,8 +976,10 @@ def cards_in(board: str, statuses: tuple[str, ...]) -> list[dict[str, Any]]:
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
         con.row_factory = sqlite3.Row
         try:
+            order = "order by rowid desc" if newest_first else "order by id"
+            tail = f" limit {int(limit)}" if limit else ""
             rows = con.execute(
-                f"select * from tasks where status in ({marks}) order by id",
+                f"select * from tasks where status in ({marks}) {order}{tail}",
                 statuses).fetchall()
         finally:
             con.close()
@@ -1363,6 +1374,25 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
     who = assignee or profile_name
     if who and who in (crew.get("profiles") or []):
         if who in crew_workers(crew):
+            # The worker's own process writes the round map and the return card. Without the
+            # plugin there the card runs and its findings are lost in silence, so it is refused
+            # here — at the moment it would matter, not discovered later.
+            state = install_state(who)
+            # A profile with no directory at all cannot be spawned by the dispatcher, and that
+            # failure is the core's to report; what this gate owns is a REAL profile that would
+            # run the card without the hook that carries its findings back.
+            exists = home_of(who).is_dir()
+            if exists and state.get("verdict") not in {"ok", "installed, disabled"}:
+                block_and_tell(board, task_id,
+                               f"crew '{crew_name}': profile '{who}' would execute this card, but "
+                               f"it does not carry kanban-plus here ({state.get('verdict')} at "
+                               f"{state.get('path')}). Its completion hook would not run: the "
+                               f"round map and any return card would be lost.\n"
+                               f"  fix: install and enable it — ln -s <checkout> "
+                               f"<profile>/plugins/kanban-plus && hermes -p {who} plugins "
+                               f"enable kanban-plus — then reclaim the card.",
+                               f"block of {task_id} on board {board} (worker without the plugin)")
+                return
             # The card arrived as the crew allows; the crew's own rules get the last word, and
             # here they are evaluated against what the card ACTUALLY carries in the database,
             # because this hook is handed only the id.
@@ -1382,6 +1412,7 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
                        f"reclaim the card.",
                        f"block of {task_id} on board {board} (not a worker)")
         return
+
     reason = _refusal(crew_name, board, crew,
                       f"profile '{who or '(unknown)'}' is not a member of it.",
                       f"assign a member of '{crew_name}' and reclaim the card.")
@@ -1467,6 +1498,7 @@ TEST BEFORE TRUSTING IT
   /crew rules <crew> test t_<id>               what the rules say about a REAL card
   /crew rules <crew> test t_<id> --seam claim  the same, with the shape the claim hands over
   /crew rules <crew> test --blocked --summary  the whole backlog at once
+  /crew rules <crew> test --recent 20          the last 20 real cards: what would be refused
   A rule proved only with a card you wrote yourself proves what you already believe.
 
 ROUNDS (optional, per crew)
@@ -1477,6 +1509,52 @@ ROUNDS (optional, per crew)
   A card writes round=<value> in its body. On completion the card gets a comment with both
   exits and the artifact. /crew rounds <crew> check  validates the table.
 """
+
+
+def crew_warnings(name: str, crew: dict[str, Any]) -> list[str]:
+    """States that are legal and still leave the crew unprotected — said plainly.
+
+    Nothing here refuses work: these are the observations a person would make after reading the
+    files, made for them. Each one names what is weaker than it looks.
+    """
+    out: list[str] = []
+    rules, errors = load_rules(name, crew)
+    if errors:
+        out.append(f"the rules file does not load, so no rule is being applied: {errors[0]}")
+    elif not rules:
+        out.append("no card contract: only the structural checks apply (board, creator, member, "
+                   "worker) — every card shape is accepted")
+    members = crew.get("profiles") or []
+    if members and not crew_workers(crew):
+        out.append("no member executes cards: every card assigned here is blocked at the claim")
+    if rules:
+        creators = {str((r.get("scope") or {}).get("creator") or "") for r in rules}
+        creators.discard("")
+        if len(creators) == len({str((r.get("scope") or {}).get("creator") or "all")
+                                 for r in rules}) and creators:
+            out.append("every rule is scoped by creator, so a card written by anyone else is "
+                       "judged by nothing but the structural checks")
+        blind = [str(r.get("id")) for r in rules if not r.get("fix")]
+        if blind:
+            out.append(f"rule(s) without a fix, so the refusal says what is wrong but not what "
+                       f"to write: {', '.join(blind)}")
+        kinds = {str((r.get("when") or {}).get("kind") or "") for r in rules}
+        kinds.discard("")
+        if kinds:
+            declares = any("kind=" in str(s.get("text") or s.get("pattern") or "")
+                           for r in rules for s in (r.get("assert") or [])
+                           if isinstance(s, dict))
+            if not declares:
+                out.append("rules are scoped by kind=, but nothing makes a card declare it — a "
+                           "card that omits the token escapes them all")
+    for board in (crew.get("boards") or []):
+        rows = cards_in(board, ("done", "blocked", "ready", "running", "review", "triage"))
+        blocked = [r for r in rows if r.get("status") == "blocked"]
+        if len(blocked) >= 5 and len(blocked) * 2 >= len(rows):
+            out.append(f"board '{board}': {len(blocked)} of {len(rows)} cards are blocked — if "
+                       f"they look legitimate, a rule may be refusing work it should not "
+                       f"(/crew rules {name} test --recent 20)")
+    return out
 
 
 def update_cache_path() -> Path:
@@ -1965,6 +2043,31 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             return ("usage: /crew rules test <crew> <card.json | t_xxx> [create|refuse]\n"
                     "       /crew rules test <crew> --blocked\n"
                     "       /crew rules test <crew> --board <slug>")
+        if "--recent" in parts:
+            index = parts.index("--recent")
+            try:
+                how_many = int(parts[index + 1])
+            except (IndexError, ValueError):
+                return wrong("rules", "--recent needs a number, e.g. --recent 20")
+            statuses = ("done", "blocked", "ready", "running", "review", "triage")
+            out, refused, total = [f"crew '{name}' — the last {how_many} card(s) on its boards:"], 0, 0
+            for board in (crew.get("boards") or []):
+                for row in cards_in(board, statuses, limit=how_many, newest_first=True):
+                    total += 1
+                    failures = card_failures(name, crew, card_view(row=row, board=board),
+                                             board, seam="claim")
+                    if not failures:
+                        continue
+                    refused += 1
+                    ids = ", ".join(f["id"] for f in failures)
+                    out.append(f"  {row['id']}  {row.get('status'):8s} REFUSED: {ids}")
+            out.append(f"{total} card(s), {refused} would be refused")
+            if refused:
+                out.append(f"  A rule that refuses cards it should not is the failure this file "
+                           f"cannot see by itself. Read a few and decide: /crew rules {name} test "
+                           f"t_<id> --seam claim")
+            return "\n".join(out)
+
         if "--blocked" in parts or "--board" in parts:
             summary = "--summary" in parts
             if len(parts) > 3 and parts[3] == "--board":
@@ -2092,7 +2195,8 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
                        f"boards=[{', '.join(crew.get('boards') or []) or '-'}]"
                        + (f" workers=[{', '.join(crew.get('workers') or [])}]"
                           if crew.get("workers") else "")
-                       + f"\n{state}")
+                       + f"\n{state}"
+                       + "".join(f"\n  note: {w}" for w in crew_warnings(name, crew)))
         return "\n".join(out)
     if parts[0] in {"board", "who"}:
         if len(parts) < 2:
