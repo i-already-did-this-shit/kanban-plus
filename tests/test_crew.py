@@ -986,6 +986,22 @@ class RulesTest(unittest.TestCase):
         self.assertIn("POSIX character class", msg)
         self.assertIn("/crew rules pay check", msg)
 
+    def test_a_wrong_command_names_the_form_of_that_verb(self):
+        out = crew.handle_command("can pay lead")
+        self.assertIn("needs a crew, a caller", out)
+        self.assertIn("usage: /crew can pay <caller>", out.replace("<crew>", "pay"))
+        self.assertIn("/crew help", out)
+
+    def test_a_typo_suggests_the_nearest_verb(self):
+        out = crew.handle_command("profles pay a,b")
+        self.assertIn("did you mean 'profiles'", out)
+
+    def test_an_unknown_crew_says_how_to_see_and_create(self):
+        out = crew.handle_command("rules ghost check")
+        self.assertIn("does not exist", out)
+        self.assertIn("/crew list", out)
+        self.assertIn("/crew new ghost", out)
+
     def test_crew_help_says_what_is_enforced_and_where(self):
         out = crew.handle_command("help")
         for token in ("creator-known", "workers", "files: rules:", "[kanban-plus",

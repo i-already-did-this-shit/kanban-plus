@@ -25,6 +25,7 @@ hardcoded as a default.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import logging
 import os
@@ -266,7 +267,7 @@ def find_boards(text: str, crews: dict[str, dict[str, Any]]) -> str:
     """Search by slug or display name; every hit is reported BY SLUG, never by name."""
     needle = text.strip().lower()
     if not needle:
-        return "usage: /crew find <text>"
+        return wrong("find", "what text?")
     hits = []
     for slug, meta in sorted(all_boards().items()):
         if needle in slug.lower() or needle in (meta.get("name") or "").lower():
@@ -1664,13 +1665,42 @@ USAGE = (
 )
 
 
+VERB_USAGE = {
+    "list": "/crew list",
+    "board": "/crew board <slug>",
+    "find": "/crew find <text>",
+    "new": "/crew new <name>",
+    "profiles": "/crew profiles <crew> <p1,p2,...>",
+    "boards": "/crew boards <crew> <b1,b2,...>",
+    "can": "/crew can <crew> <caller> <callee,callee>   (or: /crew can <crew> <caller> -)",
+    "workers": "/crew workers <crew> <p1,p2,...>        (or: /crew workers <crew> -)",
+    "return": "/crew return <crew> card <profile>       (or: /crew return <crew> off)",
+    "rules": "/crew rules <crew> [check | test t_<id> [--seam create|claim]]  ·  /crew rules help",
+    "rounds": "/crew rounds <crew> [check]  ·  /crew rounds help",
+    "doctor": "/crew doctor",
+    "rm": "/crew rm <crew>",
+    "help": "/crew help",
+}
+
+
+def wrong(verb: str, problem: str) -> str:
+    """A command that was called wrong: what is wrong, the exact form, and where to read more.
+
+    A bare usage list makes the reader find the verb again; naming the form of THAT verb, with
+    the help pointer, is the difference between a correction and a search.
+    """
+    usage = VERB_USAGE.get(verb) or "/crew help"
+    pointer = ("/crew rules help" if verb in {"rules", "rounds"} else "/crew help")
+    return f"{problem}\n  usage: {usage}\n  → {pointer}"
+
+
 def _cmd_can(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
     """`/crew can <crew> <caller> <callee,callee>` — set one caller's allowlist. `-` clears it."""
     if len(parts) < 4:
-        return "usage: /crew can <crew> <caller> <callee,callee> | - to clear"
+        return wrong("can", "a can edge needs a crew, a caller and at least one callee")
     name, caller = parts[1], parts[2]
     if name not in crews:
-        return f"crew '{name}' does not exist"
+        return f"crew '{name}' does not exist\n  crews: /crew list  ·  create: /crew new {name}"
     crew = crews[name]
     people = crew.get("profiles") or []
     if caller not in people:
@@ -1698,17 +1728,17 @@ def _cmd_can(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
 def _cmd_return(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
     """`/crew return <crew> card <profile> | off` — how a finished card hands its answer back."""
     if len(parts) < 3:
-        return "usage: /crew return <crew> card <profile> | off"
+        return wrong("return", "a return needs a crew, the mode and the profile")
     name, mode = parts[1], parts[2].lower()
     if name not in crews:
-        return f"crew '{name}' does not exist"
+        return f"crew '{name}' does not exist\n  crews: /crew list  ·  create: /crew new {name}"
     crew = crews[name]
     if mode in {"off", "none"}:
         crew["return"] = {"mode": "off", "to": ""}
         save(crews)
         return f"crew '{name}': return is off"
     if mode != "card" or len(parts) < 4:
-        return "usage: /crew return <crew> card <profile> | off"
+        return wrong("return", "a return needs a crew, the mode and the profile")
     to = parts[3]
     if to not in (crew.get("profiles") or []):
         return f"'{to}' is not a member of '{name}'"
@@ -1741,10 +1771,10 @@ def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -
 def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
     """`/crew rules <crew> [help | init | check | test <card.json> [create|refuse]]`."""
     if len(parts) < 2:
-        return "usage: /crew rules <crew> [check | test <card.json>]"
+        return wrong("rules", "a rules command needs a crew")
     name = parts[1]
     if name not in crews:
-        return f"crew '{name}' does not exist"
+        return f"crew '{name}' does not exist\n  crews: /crew list  ·  create: /crew new {name}"
     crew = crews[name]
     sub = parts[2] if len(parts) > 2 else ""
     if sub in {"help", "-h", "--help"}:
@@ -1789,7 +1819,7 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             summary = "--summary" in parts
             if len(parts) > 3 and parts[3] == "--board":
                 if len(parts) < 5 or parts[4].startswith("--"):
-                    return "usage: /crew rules test <crew> --board <slug> [--summary]"
+                    return wrong("rules", "--board needs a board slug")
                 boards = [parts[4]]
             else:
                 boards = list(crew.get("boards") or [])
@@ -1840,7 +1870,7 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             index = parts.index("--seam")
             seam = parts[index + 1] if len(parts) > index + 1 else "create"
             if seam not in {"create", "claim"}:
-                return "usage: --seam create|claim"
+                return wrong("rules", "--seam takes create or claim")
         failures = card_failures(name, crew, card, board, seam)
         expected = parts[4].strip().lower() if len(parts) > 4 else ""
         verdict = ("refuse" if failures else "create")
@@ -1857,7 +1887,7 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
 def _cmd_workers(crews: dict[str, dict[str, Any]], name: str, values: str) -> str:
     """`/crew workers <crew> <p1,p2,...> | -` — who in the crew may execute a card."""
     if name not in crews:
-        return f"crew '{name}' does not exist"
+        return f"crew '{name}' does not exist\n  crews: /crew list  ·  create: /crew new {name}"
     crew = crews[name]
     if values.strip() in {"-", "all", "everyone"}:
         crew.pop("workers", None)
@@ -1898,7 +1928,9 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
                        + f"\n{state}")
         return "\n".join(out)
     if parts[0] in {"board", "who"}:
-        return describe_board(parts[1], crews) if len(parts) > 1 else "usage: /crew board <slug>"
+        if len(parts) < 2:
+            return wrong("board", "which board? give a slug")
+        return describe_board(parts[1], crews)
     if parts[0] in {"find", "search"}:
         return find_boards(" ".join(parts[1:]), crews)
     if parts[0] == "can":
@@ -1912,10 +1944,10 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
 
     if parts[0] == "rounds":
         if len(parts) < 2:
-            return "usage: /crew rounds <crew> [check]  ·  /crew rounds help"
+            return wrong("rounds", "a rounds command needs a crew")
         name = parts[1]
         if name not in crews:
-            return f"crew '{name}' does not exist"
+            return f"crew '{name}' does not exist\n  crews: /crew list  ·  create: /crew new {name}"
         errors = validate_rounds(name)
         checking = len(parts) > 2 and parts[2] == "check"
         if errors:
@@ -1953,15 +1985,19 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_rules(crews, parts)
     if parts[0] == "workers":
         if len(parts) < 3:
-            return "usage: /crew workers <crew> <p1,p2,...> | -"
+            return wrong("workers", "which crew, and who executes?")
         return _cmd_workers(crews, parts[1], parts[2])
     if parts[0] == "doctor":
         return doctor()
 
     verb, rest = parts[0], parts[1:]
+    if verb not in VERB_USAGE:
+        close = difflib.get_close_matches(verb, list(VERB_USAGE), n=1)
+        hint = f" — did you mean '{close[0]}'?" if close else ""
+        return f"unknown command '{verb}'{hint}\n\n" + USAGE
     if verb == "new":
         if not rest:
-            return USAGE
+            return wrong("new", "which crew? /crew new needs a name")
         name = rest[0]
         if name in crews:
             return f"crew '{name}' already exists"
@@ -1984,8 +2020,10 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
                 f"{', '.join(missing)}" if missing else "")
         return f"crew '{name}': profiles = {items}{note}"
     if verb in {"rm", "remove", "delete"}:
-        if not rest or rest[0] not in crews:
-            return USAGE
+        if not rest:
+            return wrong("rm", "which crew? /crew rm needs a name")
+        if rest[0] not in crews:
+            return wrong("rm", f"crew '{rest[0]}' does not exist") + "\n  crews: /crew list"
         crews.pop(rest[0])
         save(crews)
         return f"crew '{rest[0]}' removed"
