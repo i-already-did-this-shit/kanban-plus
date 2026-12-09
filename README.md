@@ -143,6 +143,18 @@ The payload is the card contract — `id`, `board`, `title`, `body`, `assignee`,
   a workspace path), so a check that measures those fields has to know which door it stands in.
   The plugin never simulates one seam in the other.
 
+## Staying current
+
+`/crew update` compares the installed checkout with its own `origin` and lists the commits it is
+behind. `/crew update apply` fast-forwards it, refusing when the working tree has local changes
+or the histories diverged — never `reset --hard`, never a silent merge.
+
+It reads the remote from the checkout, so a fork or a mirror needs no configuration. The network
+is touched only here, only when the command runs; no card and no hook ever does.
+
+`/crew doctor` states the running revision, which is also what every refusal is signed with:
+a message that does not arrive is an old module, not a bug.
+
 ## Porting to another harness
 
 The three enforcement points above are the portable core: `guard_tool_call` (1),

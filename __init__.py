@@ -1526,8 +1526,14 @@ def update_status(apply: bool = False, directory: Optional[Path] = None) -> str:
                 + "\n".join("    " + line for line in dirty.splitlines()[:10]))
     code, pulled = _git(["pull", "--ff-only", "origin", branch], home)
     if code != 0:
-        return (f"{head}\n  REFUSED: not a fast-forward — local history diverged from origin.\n"
-                f"  {pulled}")
+        _, ahead = _git(["rev-list", "--count", f"origin/{branch}..HEAD"], home)
+        return (f"{head}\n  REFUSED: not a fast-forward — local history diverged from origin "
+                f"({ahead or '0'} commit(s) here that origin does not have).\n"
+                f"  Nothing was changed. If this checkout holds no work of its own, the way out "
+                f"is to reinstall from the same source:\n"
+                f"    hermes plugins install <same url> --force\n"
+                f"  If it does hold work, keep it: the divergence is upstream's, and a pull here "
+                f"would drop local commits.")
     _, now = _git(["rev-parse", "--short", "HEAD"], home)
     return (f"{head}\n  updated: {local} → {now} ({behind} commit(s)).\n"
             f"  restart the processes that load the plugin for the new module to take effect —\n"

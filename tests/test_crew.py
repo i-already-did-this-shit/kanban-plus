@@ -843,6 +843,36 @@ class RulesTest(unittest.TestCase):
         out = crew.update_status(apply=True, directory=base)
         self.assertIn("no 'origin' remote", out)
 
+    def test_update_names_the_way_out_when_the_upstream_rewrote_history(self):
+        import subprocess as sp
+        base = Path(self.tmp.name)
+
+        def git(*args, cwd):
+            return sp.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                          env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+
+        origin = base / "o.git"
+        sp.run(["git", "init", "--bare", "-q", str(origin)], capture_output=True)
+        a = base / "a"
+        git("clone", "-q", str(origin), str(a), cwd=base)
+        (a / "f").write_text("1")
+        git("add", "f", cwd=a); git("commit", "-qm", "base", cwd=a)
+        branch = git("rev-parse", "--abbrev-ref", "HEAD", cwd=a).stdout.strip()
+        git("push", "-q", "origin", branch, cwd=a)
+        install = base / "i"
+        git("clone", "-q", str(origin), str(install), cwd=base)
+        (install / "mine").write_text("local")
+        git("add", "mine", cwd=install); git("commit", "-qm", "local work", cwd=install)
+
+        (a / "f").write_text("2"); git("commit", "-qam", "rewritten", cwd=a)
+        git("push", "-q", "--force", "origin", branch, cwd=a)
+
+        out = crew.update_status(apply=True, directory=install)
+        self.assertIn("not a fast-forward", out)
+        self.assertIn("hermes plugins install", out)
+        self.assertIn("Nothing was changed", out)
+
     def test_update_says_when_the_install_is_not_a_checkout(self):
         out = crew.update_status(directory=Path(self.tmp.name) / "nothing")
         self.assertIn("not a git checkout", out)
