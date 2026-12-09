@@ -6,7 +6,6 @@ kind: standalone
 provides_hooks:
   - pre_tool_call
   - kanban_task_claimed
+  - kanban_task_completed
 provided_commands:
   - crew
-capabilities:
-  - tools.override

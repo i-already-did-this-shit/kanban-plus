@@ -25,7 +25,14 @@ plugin that pokes it is one upgrade away from silently disagreeing. Core state i
 
 ## Install
 
-The code lives in one place; Hermes only sees a symlink to it.
+Through the official installer — the checkout lands in the canonical plugin directory and stays
+updatable with `hermes plugins update`:
+
+```bash
+hermes plugins install <repo url> --enable
+```
+
+A symlink works too, for working on the code in place:
 
 ```bash
 ln -s <checkout>/kanban-plus <hermes home>/profiles/<profile>/plugins/kanban-plus
