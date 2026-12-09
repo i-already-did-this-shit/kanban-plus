@@ -986,6 +986,19 @@ class RulesTest(unittest.TestCase):
         self.assertIn("POSIX character class", msg)
         self.assertIn("/crew rules pay check", msg)
 
+    def test_a_body_assert_with_the_wrong_key_is_refused_not_ignored(self):
+        """`{"body": "contains", "value": ...}` used to pass in silence: it looked like a rule."""
+        self._crew([{"id": "no-git-add", "scope": {"crew": "pay"},
+                     "assert": [{"body": "contains", "value": "git add ."}],
+                     "because": "x", "fix": "y"}])
+        problems = crew.check_rules_file("pay", crew.load()["pay"])
+        self.assertTrue(any("cannot fire" in p for p in problems), problems)
+        out = crew.handle_command(
+            "rules pay test " + self._card_file(
+                {"title": "t", "body": "git add .", "assignee": "exec", "board": "default"})
+            + " refuse")
+        self.assertIn("cannot fire", out)
+
     def test_check_flags_a_posix_character_class(self):
         """[[:space:]] is POSIX; in Python re it silently matches the wrong thing."""
         self._crew([{"id": "kind-required", "scope": {"crew": "pay"},

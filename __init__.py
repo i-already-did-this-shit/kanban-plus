@@ -816,14 +816,30 @@ def _assert_failures(spec: dict[str, Any], card: dict[str, Any], board: str) -> 
     if "body" in spec:
         body = str(card.get("body") or "")
         mode = str(spec["body"])
-        if mode == "contains" and str(spec.get("text") or "") not in body:
-            return [f"body does not contain {spec.get('text')!r}"]
-        if mode == "regex":
+        # A rule that cannot fire is worse than no rule: it looks like protection. A body assert
+        # with the wrong key name used to pass in silence, so a misspelt rule was indistinguishable
+        # from a satisfied one — the exact failure this mechanism exists to remove.
+        if mode == "contains":
+            text = str(spec.get("text") or "")
+            if not text:
+                return ["assert 'body: contains' has no 'text' — this rule cannot fire; "
+                        "write {\"body\": \"contains\", \"text\": \"...\"}"]
+            if text not in body:
+                return [f"body does not contain {text!r}"]
+        elif mode == "regex":
+            pattern = str(spec.get("pattern") or "")
+            if not pattern:
+                return ["assert 'body: regex' has no 'pattern' — this rule cannot fire"]
             where = str(spec.get("where") or "anywhere")
             target = first_line_block(body) if where == "first-line-block" else body
-            if not re.search(str(spec.get("pattern") or ""), target):
+            if not re.search(pattern, target):
                 where_text = "the first non-empty line" if where == "first-line-block" else "the body"
-                return [f"{where_text} does not match /{spec.get('pattern')}/"]
+                return [f"{where_text} does not match /{pattern}/"]
+        else:
+            return [f"unsupported body assert {mode!r} — use \"contains\" or \"regex\""]
+        for key in spec:
+            if key not in {"body", "text", "pattern", "where"}:
+                return [f"unknown key {key!r} in a body assert — accepted: body, text, pattern, where"]
         return []
     if "count" in spec and str(spec["count"]) == "running_by_assignee":
         assignee = str(card.get("assignee") or "")
@@ -1063,6 +1079,26 @@ def check_rules_file_content(crew_name: str, crew: dict[str, Any], rules: list[d
         for spec in (rule.get("assert") or []):
             if not isinstance(spec, dict) or not ({"arg", "body", "count"} & set(spec)):
                 problems.append(f"rule '{rid}': unsupported assert {spec!r}")
+            elif "body" in spec:
+                # Caught here as well as at evaluation: `check` must say a rule cannot fire
+                # BEFORE a card is created, not after the rule has been trusted for a day.
+                mode = spec.get("body")
+                needed = {"contains": "text", "regex": "pattern"}.get(str(mode))
+                if needed is None:
+                    problems.append(f"rule '{rid}': unsupported body assert {mode!r}")
+                elif not str(spec.get(needed) or "").strip():
+                    problems.append(f"rule '{rid}': body assert {mode!r} has no '{needed}' — "
+                                    f"it cannot fire")
+                else:
+                    # A body assert is still how a crew makes kind= mandatory, so it counts for
+                    # the `when.kind` check below — and a POSIX class hides there too.
+                    value = str(spec.get(needed))
+                    if "kind=" in value:
+                        declares_kind = True
+                    if "[[" in value:
+                        problems.append(
+                            f"rule '{rid}': pattern uses a POSIX character class ({value!r}); "
+                            f"Python re does not read it as you do — use a real class")
             else:
                 pattern = str(spec.get("pattern") or spec.get("matches") or "")
                 if "kind=" in pattern or "kind=" in str(spec.get("text") or ""):
