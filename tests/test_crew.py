@@ -986,6 +986,18 @@ class RulesTest(unittest.TestCase):
         self.assertIn("POSIX character class", msg)
         self.assertIn("/crew rules pay check", msg)
 
+    def test_not_contains_forbids_what_contains_requires(self):
+        """`contains` demands the text; a prohibition written with it demands the forbidden thing."""
+        self._crew([{"id": "no-dot", "scope": {"crew": "pay"},
+                     "assert": [{"body": "not_contains", "text": "git add ."}],
+                     "because": "x", "fix": "y"}])
+        bad = self._card_file({"title": "t", "body": "rode git add .", "assignee": "exec",
+                               "board": "default"})
+        good = self._card_file({"title": "t", "body": "rode git add src/a.py", "assignee": "exec",
+                                "board": "default"})
+        self.assertIn("forbids", crew.handle_command("rules pay test " + bad + " refuse"))
+        self.assertIn("would be created", crew.handle_command("rules pay test " + good + " create"))
+
     def test_a_body_assert_with_the_wrong_key_is_refused_not_ignored(self):
         """`{"body": "contains", "value": ...}` used to pass in silence: it looked like a rule."""
         self._crew([{"id": "no-git-add", "scope": {"crew": "pay"},

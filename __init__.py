@@ -819,13 +819,19 @@ def _assert_failures(spec: dict[str, Any], card: dict[str, Any], board: str) -> 
         # A rule that cannot fire is worse than no rule: it looks like protection. A body assert
         # with the wrong key name used to pass in silence, so a misspelt rule was indistinguishable
         # from a satisfied one — the exact failure this mechanism exists to remove.
-        if mode == "contains":
+        if mode in {"contains", "not_contains"}:
             text = str(spec.get("text") or "")
             if not text:
-                return ["assert 'body: contains' has no 'text' — this rule cannot fire; "
-                        "write {\"body\": \"contains\", \"text\": \"...\"}"]
-            if text not in body:
+                return [f"assert 'body: {mode}' has no 'text' — this rule cannot fire; "
+                        f"write {{\"body\": \"{mode}\", \"text\": \"...\"}}"]
+            present = text in body
+            # `contains` REQUIRES the text; `not_contains` FORBIDS it. They read as opposites and
+            # are the opposite of each other — a prohibition written with `contains` is a rule
+            # that demands the very thing it was meant to stop, and it fires on nothing.
+            if mode == "contains" and not present:
                 return [f"body does not contain {text!r}"]
+            if mode == "not_contains" and present:
+                return [f"body contains {text!r}, which this rule forbids"]
         elif mode == "regex":
             pattern = str(spec.get("pattern") or "")
             if not pattern:
@@ -1083,7 +1089,8 @@ def check_rules_file_content(crew_name: str, crew: dict[str, Any], rules: list[d
                 # Caught here as well as at evaluation: `check` must say a rule cannot fire
                 # BEFORE a card is created, not after the rule has been trusted for a day.
                 mode = spec.get("body")
-                needed = {"contains": "text", "regex": "pattern"}.get(str(mode))
+                needed = {"contains": "text", "not_contains": "text",
+                          "regex": "pattern"}.get(str(mode))
                 if needed is None:
                     problems.append(f"rule '{rid}': unsupported body assert {mode!r}")
                 elif not str(spec.get(needed) or "").strip():
