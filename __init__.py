@@ -1592,6 +1592,59 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
 # ---------------------------------------------------------------- /crew
 
 
+CREW_HELP = """\
+CREWS — what a crew is, and what is enforced where
+
+A crew is a name, the profiles that belong to it, and the boards it owns. It adds no new
+structure: a Hermes board already is a project (its own DB, workspaces, dispatcher). A crew
+states which boards are its own and who may work them.
+
+STORE  <HERMES_REAL_HOME>/crews.json (0600) — never inside kanban.db, never inside a project.
+  A board belongs to ONE crew. A board no crew claimed is inert: it takes no work.
+
+WHAT IS ENFORCED, AND WHERE
+  create    the board must belong to a crew; the assignee must be a member; `can_call` decides
+            who may route work to whom (strict allowlist when present)
+  claim     runs in the dispatcher, before any worker spawns. Covers what no tool hook sees
+            (a CLI assign, a dashboard click). In order:
+              1. board without a crew              → blocked
+              2. creator is neither a member nor `user` → blocked (`creator-known`): a machine
+                 was never refusable, so its card is not assumed to follow the contract
+              3. assignee is not a member          → blocked
+              4. assignee is a member but not a worker → blocked, naming who executes
+              5. the crew's rules, and round=      → blocked, all failures at once
+  completed runs in the worker: files the crew's return card, if the crew declared one.
+
+READING A REFUSAL
+  First line is the rule ids and nothing else — a truncated message still names what fired.
+  Then, per rule: its `because`, the problems found, and the `fix`.
+  Then `files: rules: N ok · rounds: N ok` — the state of the crew's own files.
+  Then, on a claim block, where to see the shape the claim hands over.
+  Every message is signed `[kanban-plus <rev>]`: a refusal that does not arrive is a session
+  running an older module, not a bug.
+
+COMMANDS
+  /crew list                          crews, with plugin coverage
+  /crew board <slug>                  who works on this board
+  /crew find <text>                   search boards, answered in slugs
+  /crew new <name>
+  /crew profiles <name> <p1,p2,...>   membership
+  /crew boards <name> <b1,b2,...>     which boards it owns
+  /crew can <name> <caller> <callee,callee> | -     routing allowlist
+  /crew workers <name> <p1,p2,...> | -              who executes; `-` means every member
+  /crew return <name> card <profile> | off          a finished card files a return card
+  /crew rules <name> [help|init|check|test ...]     the card contract — see /crew rules help
+  /crew rounds <name> [check]                       the stage table
+  /crew doctor                        install per profile, coverage, inert boards
+  /crew rm <name>
+
+EVERY CREWMATE NEEDS THE PLUGIN
+  Each check runs in a different process: the caller's for create, the dispatcher's for the
+  claim, the worker's for the return card. A profile without it is a hole, and `/crew doctor`
+  names it.
+"""
+
+
 USAGE = (
     "crew — kanban crews\n"
     "  /crew list                          crews, with plugin coverage\n"
@@ -1603,7 +1656,9 @@ USAGE = (
     "  /crew can <name> <caller> <callee,callee> | - to clear\n"
     "  /crew workers <name> <p1,p2,...> | - to let every member execute\n"
     "  /crew return <name> card <profile> | off\n"
-    "  /crew rules <name> [help | init | check | test <card.json> [create|refuse]]\n"
+    "  /crew rules <name> [help | init | check | test <card.json|t_xxx> [--seam] ]\n"
+    "  /crew rounds <name> [check]         the crew's stage table\n"
+    "  /crew help                          what a crew is, and what is enforced where\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew rm <name>"
 )
@@ -1850,13 +1905,14 @@ def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> 
         return _cmd_can(crews, parts)
     if parts[0] == "return":
         return _cmd_return(crews, parts)
-    if parts[0] in {"help", "?"} or (parts[0] == "rules" and len(parts) > 1
-                                     and parts[1] in {"help", "?"}):
+    if parts[0] in {"help", "?"}:
+        return CREW_HELP
+    if parts[0] in {"rules", "rounds"} and len(parts) > 1 and parts[1] in {"help", "?"}:
         return RULES_HELP
 
     if parts[0] == "rounds":
         if len(parts) < 2:
-            return "usage: /crew rounds <crew> [check]"
+            return "usage: /crew rounds <crew> [check]  ·  /crew rounds help"
         name = parts[1]
         if name not in crews:
             return f"crew '{name}' does not exist"

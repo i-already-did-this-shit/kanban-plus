@@ -986,12 +986,25 @@ class RulesTest(unittest.TestCase):
         self.assertIn("POSIX character class", msg)
         self.assertIn("/crew rules pay check", msg)
 
+    def test_crew_help_says_what_is_enforced_and_where(self):
+        out = crew.handle_command("help")
+        for token in ("creator-known", "workers", "files: rules:", "[kanban-plus",
+                      "/crew rounds", "doctor"):
+            self.assertIn(token, out)
+        self.assertIn("CREWS", out)
+
+    def test_rounds_help_is_the_rules_page_not_an_unknown_crew(self):
+        out = crew.handle_command("rounds help")
+        self.assertIn("CARD RULES", out)
+        self.assertNotIn("does not exist", out)
+
     def test_rules_help_documents_the_vocabulary_and_the_traps(self):
         out = crew.handle_command("rules help")
         for token in ("not_contains", "first-line-block", "running_by_assignee",
                       "seam", "--seam claim", "POSIX", "rounds.json"):
             self.assertIn(token, out)
-        self.assertIn("RULES", crew.handle_command("help"))
+        self.assertIn("RULES", crew.handle_command("rules help"))
+        self.assertIn("CREWS", crew.handle_command("help"))
 
     def test_not_contains_forbids_what_contains_requires(self):
         """`contains` demands the text; a prohibition written with it demands the forbidden thing."""
