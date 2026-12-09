@@ -34,6 +34,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -416,6 +417,13 @@ def doctor() -> str:
     lines.append(revision_note(PLUGIN_REV, disk if code == 0 else "")
                  + ("" if code == 0
                     else "  (not a git checkout: /crew update cannot pull it)"))
+    if code == 0:
+        # doctor is a diagnostic and is run on purpose: this is where the update check is paid
+        # for, so every ordinary command can repeat the answer without touching the network.
+        verdict = update_status()
+        state = update_notice() or ("up to date" if "up to date" in verdict
+                                    else verdict.splitlines()[-1].strip())
+        lines.append(f"update:   {state}")
     lines.append("profiles:")
     verdicts = [install_state(p) for p in all_profile_names()]
     for state in verdicts:
@@ -1471,6 +1479,53 @@ ROUNDS (optional, per crew)
 """
 
 
+def update_cache_path() -> Path:
+    return data_home() / "kanban" / "update.json"
+
+
+def read_update_cache() -> dict[str, Any]:
+    try:
+        data = json.loads(update_cache_path().read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_update_cache(entry: dict[str, Any]) -> None:
+    path = update_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(entry, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def update_notice() -> str:
+    """One line when the last check found this install behind — the cache, never the network.
+
+    A card is never slowed down or made to depend on a remote: the check happens when someone
+    runs `/crew update` or `/crew doctor`, and its result is what ordinary commands repeat.
+    """
+    data = read_update_cache()
+    try:
+        behind = int(data.get("behind") or 0)
+        checked = float(data.get("checked_at") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if not data:
+        return ""
+    if behind <= 0:
+        age = int((time.time() - checked) // 86400) if checked else 0
+        if checked and age >= 7:
+            return f"kanban-plus: last update check {age} day(s) ago — /crew update"
+        return ""
+    age = int(time.time() - checked) if checked else 0
+    when = "just now" if age < 3600 else (f"{age // 3600}h ago" if age < 86400
+                                          else f"{age // 86400}d ago")
+    return (f"⚠ kanban-plus is {behind} commit(s) behind origin (checked {when}) — "
+            f"/crew update apply")
+
+
 def revision_note(running: str, on_disk: str) -> str:
     """The revision in this process against the one on disk.
 
@@ -1525,6 +1580,8 @@ def update_status(apply: bool = False, directory: Optional[Path] = None) -> str:
     _git(["fetch", "--quiet", "origin", branch], home)
     _, count = _git(["rev-list", "--count", f"HEAD..origin/{branch}"], home)
     behind = int(count) if count.isdigit() else 0
+    write_update_cache({"checked_at": time.time(), "branch": branch, "running": local,
+                        "remote": remote_sha[:7], "behind": behind})
     head = f"kanban-plus {local} on {branch}  ({origin})"
     if behind == 0:
         return head + "\n  up to date."
@@ -1997,6 +2054,23 @@ def _cmd_workers(crews: dict[str, dict[str, Any]], name: str, values: str) -> st
 
 
 def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
+    """The `/crew` command, with the one-line update notice attached to ordinary answers.
+
+    A person using the tool should learn that it is behind without going to look; a diagnostic
+    (`update`, `doctor`, `help`) is where that question is asked and answered in full.
+    """
+    text = (command or "").strip()
+    if args and isinstance(args, dict):
+        text = text or str(args.get("args") or "")
+    verb = text.split()[0] if text.split() else ""
+    out = _dispatch(command=command, args=args)
+    if verb in {"update", "upgrade", "doctor", "help", "?"}:
+        return out
+    note = update_notice()
+    return out if not note or note in out else f"{out}\n\n{note}"
+
+
+def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
     """The ``/crew`` slash command. Mutations write the store; the hooks re-read it."""
     text = (command or "").strip()
     if args and isinstance(args, dict):

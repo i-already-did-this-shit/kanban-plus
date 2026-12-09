@@ -153,7 +153,12 @@ It reads the remote from the checkout, so a fork or a mirror needs no configurat
 is touched only here, only when the command runs; no card and no hook ever does.
 
 `/crew doctor` states the running revision, which is also what every refusal is signed with:
-a message that does not arrive is an old module, not a bug.
+a message that does not arrive is an old module, not a bug. Doctor also performs the update
+check and reports it (`update: up to date` / the distance from origin).
+
+That answer is cached, and every ordinary `/crew` command repeats it as one line when the
+install is behind — so using the tool tells you it is behind without anyone going to look. The
+cache is fed by `doctor` and `update` only: no hook and no card ever touches the network.
 
 ## Porting to another harness
 

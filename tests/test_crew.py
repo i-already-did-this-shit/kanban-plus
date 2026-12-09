@@ -844,6 +844,26 @@ class RulesTest(unittest.TestCase):
         out = crew.update_status(apply=True, directory=base)
         self.assertIn("no 'origin' remote", out)
 
+    def test_a_normal_command_repeats_the_last_update_verdict(self):
+        """The notice comes from the cache: no command pays for the network twice."""
+        crew.write_update_cache({"checked_at": __import__("time").time(), "branch": "main",
+                                 "running": "abc1234", "remote": "def5678", "behind": 3})
+        out = crew.handle_command("list")
+        self.assertIn("3 commit(s) behind origin", out)
+        self.assertIn("/crew update apply", out)
+        self.assertIn("behind origin", crew.update_notice())
+
+    def test_an_up_to_date_cache_says_nothing(self):
+        crew.write_update_cache({"checked_at": __import__("time").time(), "branch": "main",
+                                 "running": "abc1234", "remote": "abc1234", "behind": 0})
+        self.assertEqual(crew.update_notice(), "")
+        self.assertNotIn("behind origin", crew.handle_command("list"))
+
+    def test_a_stale_cache_asks_for_a_check(self):
+        crew.write_update_cache({"checked_at": __import__("time").time() - 8 * 86400,
+                                 "branch": "main", "running": "abc", "remote": "abc", "behind": 0})
+        self.assertIn("last update check 8 day(s) ago", crew.update_notice())
+
     def test_revision_note_flags_a_process_older_than_the_checkout(self):
         """A plugin update moves files; a live gateway keeps the module it imported."""
         self.assertEqual(crew.revision_note("abc1234", "abc1234"), "revision: abc1234")
