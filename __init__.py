@@ -1405,9 +1405,9 @@ WHERE
 SHAPE
   {"rules": [
      {"id": "no-git-add-dot",                       // unique; it is what the refusal lists first
-      "scope": {"crew": "gsd-crew",                 // crew  — every card of the crew
-                "creator": "gsd-orchestrator",      // creator — only cards this profile created
-                "assignee": "gsd-phase-executor"},  // assignee — only cards for this profile
+      "scope": {"crew": "content",                 // crew  — every card of the crew
+                "creator": "lead",      // creator — only cards this profile created
+                "assignee": "writer"},  // assignee — only cards for this profile
       "when": {"kind": "phase-round"},              // only cards whose body declares kind=
       "assert": [ ... ],                            // all of them must hold
       "external": {"cmd": "./lint.sh", "timeout_seconds": 5, "cwd": "crew_home"},
@@ -1424,7 +1424,7 @@ ASSERTS — every one of these is "the card must satisfy this"
   {"arg": "<field>", "lte": 7200}                       number must be <= 7200
   {"arg": "<field>", "matches": "^agent-"}              string must match the regex (re.search)
   {"arg": "skills", "each": "nonempty"}                 every list entry non-empty
-  {"arg": "skills", "each": {"matches": "^gsd-agent-"}} every list entry matches
+  {"arg": "skills", "each": {"matches": "^agent-"}} every list entry matches
 
   {"body": "contains", "text": "aceite="}               the body MUST contain this text
   {"body": "not_contains", "text": "git add ."}         the body MUST NOT contain this text

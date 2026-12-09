@@ -1097,19 +1097,19 @@ class RulesTest(unittest.TestCase):
 
     def test_each_matches_checks_every_entry(self):
         self._crew([{"id": "skills-prefix", "scope": {"crew": "pay"},
-                     "assert": [{"arg": "skills", "each": {"matches": "^gsd-agent-"}}],
+                     "assert": [{"arg": "skills", "each": {"matches": "^agent-"}}],
                      "because": "x", "fix": "y"}])
-        self._create(skills=["gsd-agent-a", "gsd-agent-b"])
+        self._create(skills=["agent-a", "agent-b"])
         with self.assertRaises(PermissionError) as ctx:
-            self._create(skills=["gsd-agent-a", "outra"])
+            self._create(skills=["agent-a", "outra"])
         self.assertIn("do not match", str(ctx.exception))
 
     def test_skills_from_the_database_are_a_list_for_each(self):
         """The claim path hands `skills` as the database's JSON text, not a list."""
         self._crew([{"id": "skills-prefix", "scope": {"crew": "pay"},
-                     "assert": [{"arg": "skills", "each": {"matches": "^gsd-agent-"}}],
+                     "assert": [{"arg": "skills", "each": {"matches": "^agent-"}}],
                      "because": "x", "fix": "y"}])
-        self._board_db(skills='["gsd-agent-executor"]')
+        self._board_db(skills='["agent-executor"]')
         self.assertEqual(self._claim(), [])
 
     def _card_file(self, card):

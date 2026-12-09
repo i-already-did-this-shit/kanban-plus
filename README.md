@@ -28,7 +28,7 @@ plugin that pokes it is one upgrade away from silently disagreeing. Core state i
 The code lives in one place; Hermes only sees a symlink to it.
 
 ```bash
-ln -s /mnt/work/projects/kanban-plus /opt/data/profiles/<profile>/plugins/kanban-plus
+ln -s <checkout>/kanban-plus <hermes home>/profiles/<profile>/plugins/kanban-plus
 hermes -p <profile> plugins enable kanban-plus     # takes effect on the next session
 ```
 
