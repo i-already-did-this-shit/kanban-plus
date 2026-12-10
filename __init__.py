@@ -2080,9 +2080,9 @@ USAGE = (
     "  /crew workers <name> <p1,p2,...> | - to let every member execute\n"
     "  /crew return <name> card <profile> | off\n"
     "  /crew rules <name> [help | init | check | test <card.json|t_xxx> [--seam] ]\n"
-    /crew rounds <crew> [check]        # the crew's stage table
-    /crew card <crew> [--round <x>]    # the body's first line, assembled from the rules
-    /crew status <crew>                # its boards, by status and by stage
+    "  /crew rounds <name> [check]         the crew's stage table\n"
+    "  /crew card <name> [--round <x>]     the body's first line, assembled from the rules\n"
+    "  /crew status <name>                 its boards, by status and by stage\n"
     "  /crew help                          what a crew is, and what is enforced where\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew update [apply]                is this checkout behind origin? `apply` pulls it\n"
