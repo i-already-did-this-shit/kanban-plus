@@ -23,6 +23,10 @@ class CrewTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         os.environ["HERMES_CREW_FILE"] = str(Path(self.tmp.name) / "crews.json")
+        # The boards, the crew homes and the hook/update caches all derive from the data home.
+        # Isolating only the store made the suite read the host's boards — it passed here and
+        # failed on a machine with none.
+        os.environ["HERMES_REAL_HOME"] = self.tmp.name
 
     def tearDown(self):
         os.environ.pop("HERMES_CREW_FILE", None)
@@ -214,6 +218,7 @@ class CrewTest(unittest.TestCase):
         self.assertIn("no crews yet", crew.handle_command("list"))
         self.assertIn("created", crew.handle_command("new payments"))
         self.assertIn("profiles = ['worker']", crew.handle_command("profiles payments worker"))
+        (Path(self.tmp.name) / "kanban.db").touch()      # a real install always has the default board
         self.assertIn("boards = ['default']", crew.handle_command("boards payments default"))
         self.assertIn("worker", crew.handle_command("list"))
         self.assertIn("removed", crew.handle_command("rm payments"))
@@ -839,6 +844,12 @@ class RulesTest(unittest.TestCase):
         self.assertIn("next: /crew profiles pay", out)
         crew.handle_command("profiles pay exec")
         self.assertIn("next: /crew boards pay", crew.handle_command("profiles pay exec"))
+
+    def test_a_board_that_has_only_a_database_still_counts(self):
+        """A fresh install may have the DB before it has board.json."""
+        (crew.boards_root() / "dbonly").mkdir(parents=True, exist_ok=True)
+        (crew.boards_root() / "dbonly" / "kanban.db").touch()
+        self.assertIn("dbonly", crew.all_boards())
 
     def test_rules_init_and_rm_both_say_what_remains(self):
         crew.handle_command("new pay")

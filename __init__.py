@@ -162,12 +162,23 @@ def all_boards() -> dict[str, dict[str, Any]]:
     Archiving keeps the directory and its ``board.json`` behind (``archived: true``), so a reader
     that stops at "the file exists" reports boards that no longer exist for every other purpose.
     """
+    boards: dict[str, dict[str, Any]] = {}
     try:
-        slugs = [p.name for p in boards_root().iterdir() if (p / "board.json").exists()]
+        entries = list(boards_root().iterdir())
     except OSError:
-        return {}
-    boards = {slug: board_meta(slug) for slug in slugs}
-    return {slug: meta for slug, meta in boards.items() if not meta.get("archived")}
+        entries = []
+    for path in entries:
+        # A board is its database. `board.json` is metadata that a fresh install may not have
+        # written yet, and requiring it made `/crew boards` refuse a board the dispatcher was
+        # already using (measured on a machine whose only board is the default one).
+        if not ((path / "board.json").exists() or (path / "kanban.db").exists()):
+            continue
+        meta = board_meta(path.name)
+        if not meta.get("archived"):
+            boards[path.name] = meta
+    if (data_home() / "kanban.db").exists():
+        boards.setdefault(DEFAULT_BOARD, board_meta(DEFAULT_BOARD))
+    return boards
 
 
 def board_dbs() -> list[tuple[str, Path]]:

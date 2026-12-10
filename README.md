@@ -23,6 +23,10 @@ Three enforcement points, none of them an audit:
 Nothing is written to `kanban.db` or any other core file: the board schema is core-owned, and a
 plugin that pokes it is one upgrade away from silently disagreeing. Core state is read-only here.
 
+The plugin owns exactly three things of its own, all under the data home: `crews.json` (the
+store), `<crew home>/` (rules, rounds, the crew's check), and `kanban/{hooks.json,update.json}`
+(the last hook seen, the last update verdict). Nothing else is created or modified.
+
 ## Install
 
 Through the official installer — the checkout lands in the canonical plugin directory and stays
