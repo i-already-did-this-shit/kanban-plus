@@ -7,5 +7,7 @@ provides_hooks:
   - pre_tool_call
   - kanban_task_claimed
   - kanban_task_completed
+  - on_kanban_task_updated
+  - on_kanban_worker_exited
 provided_commands:
   - crew

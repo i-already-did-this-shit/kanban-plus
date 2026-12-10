@@ -840,6 +840,63 @@ class RulesTest(unittest.TestCase):
         self.assertIn("1 card(s): 1 blocked", out)
         self.assertIn("by round: execute 1", out)
 
+    def test_completion_is_refused_before_the_tool_call_records_it(self):
+        self._crew([{"id": "needs-artifact", "scope": {"crew": "pay"},
+                     "when": {"seam": "complete"},
+                     "assert": [{"arg": "body", "matches": "ARTIFACT"}],
+                     "because": "done without the artifact is not done", "fix": "write ARTIFACT"}])
+        self._board_db(body="kind=fix · round=execute", status="running")
+        with self.assertRaises(PermissionError) as caught:
+            crew.guard_tool_call("kanban_complete", {"task_id": "t_1", "board": "default"})
+        self.assertIn("does not accept this card as done", str(caught.exception))
+        self.assertIn("needs-artifact", str(caught.exception))
+
+    def test_a_completion_rule_does_not_refuse_creation(self):
+        self._crew([{"id": "needs-artifact", "scope": {"crew": "pay"},
+                     "when": {"seam": "complete"},
+                     "assert": [{"arg": "body", "matches": "ARTIFACT"}],
+                     "because": "x", "fix": "y"}])
+        out = crew.handle_command("rules pay test " + self._card_file(
+            {"title": "t", "body": "kind=fix", "assignee": "exec", "board": "default"}) + " create")
+        self.assertIn("would be created", out)
+
+    def test_a_rewritten_body_is_blocked_with_the_seam_named(self):
+        self._crew([{"id": "hdr", "scope": {"crew": "pay"},
+                     "assert": [{"body": "contains", "text": "aceite="}],
+                     "because": "x", "fix": "y"}])
+        self._board_db(body="ROLE: exec. Run /gsd-execute-phase")
+        calls = []
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), type("D", (), {"returncode": 0, "stdout": "", "stderr": ""})())[1]
+        try:
+            crew.on_task_updated(task_id="t_1", board="default", changed_fields=["body"])
+        finally:
+            crew.subprocess.run = real
+        joined = " ".join(" ".join(c) for c in calls)
+        self.assertIn("rewritten by something outside the crew", joined)
+        self.assertIn("aceite=", joined)
+
+    def test_a_declared_exit_code_blocks_instead_of_retrying(self):
+        self._crew([])
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "failures.json").write_text(json.dumps(
+            {"on_exit": {"78": {"kind": "capability", "note": "quota exhausted"}}}))
+        calls = []
+        real = crew.subprocess.run
+        crew.subprocess.run = lambda cmd, **kw: (calls.append(cmd), type("D", (), {"returncode": 0, "stdout": "", "stderr": ""})())[1]
+        try:
+            crew.on_worker_exited(task_id="t_1", board="default", exit_code=78,
+                                  exit_kind="nonzero_exit")
+            crew.on_worker_exited(task_id="t_1", board="default", exit_code=1,
+                                  exit_kind="nonzero_exit")
+        finally:
+            crew.subprocess.run = real
+        block = [c for c in calls if "block" in c]
+        self.assertEqual(len(block), 1, calls)
+        self.assertIn("capability", block[0])
+        self.assertIn("quota exhausted", " ".join(block[0]))
+
     def test_a_crashing_check_is_not_a_verdict(self):
         self._crew([{"id": "ext", "scope": {"crew": "pay"},
                      "external": {"cmd": "./boom.sh", "timeout_seconds": 5},

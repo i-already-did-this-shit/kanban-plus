@@ -750,7 +750,8 @@ def card_contract(card: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def rule_matches(rule: dict[str, Any], card: dict[str, Any], crew_name: str) -> bool:
+def rule_matches(rule: dict[str, Any], card: dict[str, Any], crew_name: str,
+                 seam: str = "create") -> bool:
     """Does this rule apply to this card? Scope first, then the card predicate."""
     scope = rule.get("scope") if isinstance(rule.get("scope"), dict) else {}
     if scope.get("crew") not in (None, "", crew_name):
@@ -764,7 +765,12 @@ def rule_matches(rule: dict[str, Any], card: dict[str, Any], crew_name: str) -> 
             return False
     when = rule.get("when") if isinstance(rule.get("when"), dict) else {}
     for field, wanted in when.items():
-        if field == "kind":
+        if field == "seam":
+            # A rule can belong to one door: "the artifact exists" is a completion rule, and
+            # applying it at create would refuse every card that has not run yet.
+            if seam != str(wanted):
+                return False
+        elif field == "kind":
             if card.get("kind") != wanted:
                 return False
         elif str(card.get(field) or "") != str(wanted):
@@ -953,6 +959,9 @@ def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
     try:
         payload = dict(card)
         payload["seam"] = seam
+        board_name = str(card.get("board") or board or "")
+        if card.get("id") and board_name:
+            payload["parents"] = parents_of(board_name, str(card["id"]))
         result = subprocess.run(argv, input=json.dumps(payload, ensure_ascii=False),
                                 capture_output=True, text=True, timeout=timeout,
                                 cwd=str(workdir) if workdir else None,
@@ -972,6 +981,32 @@ def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
                     f"check, not a verdict on the card. {first}"]
         return [f"external check refused (rc={result.returncode}): {(said or err)[:800]}"]
     return []
+
+
+def parents_of(board: str, task_id: str) -> list[dict[str, Any]]:
+    """The parent cards of this one, as their own contracts — read-only, from task_links.
+
+    The plugin does not know what a parent means to a crew: it hands over the same fields it
+    hands over for the card itself, and the crew's own check decides what to compare.
+    """
+    db = board_db(board)
+    if not db.exists() or not task_id:
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            ids = [row[0] for row in con.execute(
+                "select parent_id from task_links where child_id = ? order by parent_id", (task_id,))]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    out = []
+    for pid in ids:
+        row = task_row(board, str(pid))
+        if row:
+            out.append(card_contract(card_view(row=row, board=board)))
+    return out
 
 
 def cards_in(board: str, statuses: tuple[str, ...], limit: Optional[int] = None,
@@ -1040,7 +1075,7 @@ def evaluate_rules(crew_name: str, crew: dict[str, Any], card: dict[str, Any],
     # the database's JSON text, and a list assert tested against that text matches nothing.
     normalized = card_contract(card)
     for rule in rules:
-        if not rule_matches(rule, normalized, crew_name):
+        if not rule_matches(rule, normalized, crew_name, seam):
             continue
         problems: list[str] = []
         for spec in (rule.get("assert") or []):
@@ -1113,6 +1148,8 @@ def check_rules_file_content(crew_name: str, crew: dict[str, Any], rules: list[d
             if scope.get(field) and str(scope[field]) not in members:
                 problems.append(f"rule '{rid}': {field} '{scope[field]}' is not a member")
         when = when_raw if isinstance(when_raw, dict) else {}
+        if when.get("seam") and str(when["seam"]) not in {"create", "claim", "complete", "update"}:
+            problems.append(f"rule '{rid}': when.seam must be create, claim, complete or update")
         if when.get("kind"):
             uses_kind_scope.append(rid)
         for spec in (rule.get("assert") or []):
@@ -1242,8 +1279,42 @@ def _run_kanban(argv: list[str], what: str) -> None:
 # ---------------------------------------------------------------- enforcement
 
 
+COMPLETE_TOOLS = {"kanban_complete", "kanban_task_complete"}
+
+
+def guard_completion(args: dict[str, Any], **kw: Any) -> None:
+    """Refuse a completion that the crew's rules do not accept — before it is recorded.
+
+    A refusal written after the fact is decoration: the worker believes it finished. Raising
+    from ``pre_tool_call`` is the only place where "done" can still be prevented.
+    """
+    task_id = str(args.get("task_id") or args.get("id") or "").strip()
+    if not task_id:
+        return
+    board = locate_board(task_id) or str(args.get("board") or "")
+    if not board:
+        return
+    match = crew_for_board(board, load())
+    if match is None:
+        return
+    crew_name, crew = match
+    row = task_row(board, task_id)
+    if not row:
+        return
+    card = card_view(row=row, board=board)
+    failures = card_failures(crew_name, crew, card, board, seam="complete")
+    if not failures:
+        return
+    raise PermissionError(
+        signed(f"refused on board '{board}' — the crew does not accept this card as done:\n")
+        + format_failures(failures, board) + "\n" + files_state(crew_name, crew))
+
+
 def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> None:
     note_hook("pre_tool_call")
+    if str(tool_name or "") in COMPLETE_TOOLS:
+        guard_completion(dict(args or {}), **kw)
+        return
     """Refuse an assignment that names no board, an outsider, or a profile the caller may not call.
 
     Raises ``PermissionError``: ``pre_tool_call`` is fail-closed, so raising IS the block.
@@ -1327,7 +1398,93 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
             + format_failures(failures, board) + "\n" + files_state(crew_name, crew))
 
 
-def block_and_tell(board: str, task_id: str, reason: str, what: str) -> None:
+def failures_path(name: str) -> Path:
+    return crew_home(name) / "failures.json"
+
+
+def exit_policy(name: str, code: Any) -> dict[str, Any]:
+    """What this crew says a given worker exit code means. Absent file: the harness default.
+
+    The codes live in the crew's file, never in the plugin: an exit code is a fact of a
+    deployment, not of a plugin.
+    """
+    try:
+        data = json.loads(failures_path(name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    on_exit = data.get("on_exit") if isinstance(data, dict) else None
+    if not isinstance(on_exit, dict):
+        return {}
+    entry = on_exit.get(str(code))
+    return entry if isinstance(entry, dict) else {}
+
+
+def on_worker_exited(task_id: str = "", board: str = "", exit_code: Any = None,
+                     exit_kind: str = "", retry_status: str = "", **_: Any) -> None:
+    """A declared exit code stops the retry loop instead of feeding it.
+
+    The dispatcher retries a failed card until it gives up; a crew that knows an exit code is
+    terminal (a quota, a missing capability) says so once, and the card is blocked instead of
+    spending the day being retried.
+    """
+    note_hook("on_kanban_worker_exited")
+    board = board or locate_board(task_id) or ""
+    if not board or not task_id:
+        return
+    match = crew_for_board(board, load())
+    if match is None:
+        return
+    crew_name, _ = match
+    policy = exit_policy(crew_name, exit_code)
+    if not policy:
+        return
+    kind = str(policy.get("kind") or "capability")
+    if kind not in {"capability", "dependency", "needs_input", "transient"}:
+        kind = "capability"
+    note = str(policy.get("note") or "")
+    block_and_tell(board, task_id,
+                   signed(f"worker exited {exit_code} ({exit_kind or 'unknown'}); crew "
+                          f"'{crew_name}' declares this exit terminal — the card is blocked "
+                          f"instead of retried.")
+                   + (f"\n  {note}" if note else "")
+                   + f"\n  to retry anyway: hermes kanban --board {board} unblock {task_id}",
+                   f"block of {task_id} after exit {exit_code}", kind=kind)
+
+
+def on_task_updated(task_id: str = "", board: str = "", changed_fields: Any = None,
+                    **_: Any) -> None:
+    """A body rewritten by something else is re-judged, and named when it no longer fits.
+
+    The write has already committed when this fires, so the refusal cannot prevent it — what it
+    can do is stop the card before a worker runs on a body that lost its contract.
+    """
+    note_hook("on_kanban_task_updated")
+    fields = list(changed_fields or [])
+    if "body" not in fields:
+        return
+    board = board or locate_board(task_id) or ""
+    if not board or not task_id:
+        return
+    match = crew_for_board(board, load())
+    if match is None:
+        return
+    crew_name, crew = match
+    row = task_row(board, task_id)
+    if not row:
+        return
+    card = card_view(row=row, board=board)
+    failures = card_failures(crew_name, crew, card, board, seam="update")
+    if not failures:
+        return
+    block_and_tell(board, task_id,
+                   signed("the body was rewritten by something outside the crew "
+                          f"({', '.join(fields)}), and it no longer satisfies the rules:\n")
+                   + format_failures(failures, board) + "\n" + files_state(crew_name, crew),
+                   f"block of {task_id} after an external body rewrite")
+
+
+def block_and_tell(board: str, task_id: str, reason: str, what: str,
+                   kind: str = "needs_input") -> None:
     """Block the card and leave the refusal as a comment on it.
 
     A block is only a status change: the person or agent reading the card sees `blocked` and
@@ -1336,7 +1493,7 @@ def block_and_tell(board: str, task_id: str, reason: str, what: str) -> None:
     """
     signed_reason = signed(reason)
     _run_kanban([_hermes_bin(), "kanban", "--board", board, "block", task_id,
-                 "--kind", "needs_input", signed_reason], what)
+                 "--kind", kind, signed_reason], what)
     _run_kanban([_hermes_bin(), "kanban", "--board", board, "comment", task_id,
                  "--author", "kanban-plus", "--max-len", "2000", signed_reason],
                 f"comment of {task_id}")
@@ -1409,6 +1566,14 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
             # because this hook is handed only the id.
             card_now = card_view(row=row, board=board)
             failures = card_failures(crew_name, crew, card_now, board, seam="claim")
+            if not failures:
+                # The worker should know the stage before it starts, not when it ends.
+                exits = round_exits(crew_name, card_now)
+                if exits:
+                    _run_kanban([_hermes_bin(), "kanban", "--board", board, "comment", task_id,
+                                 "--author", "kanban-plus", "--max-len", "2000", signed(exits)],
+                                f"round note on claim of {task_id}")
+                return
             if failures:
                 # A blocked card says the round did not advance, and where each verdict would
                 # have led — the same map a finished card gets, at the moment it matters most.
@@ -2527,5 +2692,7 @@ def register(ctx) -> None:
     ctx.register_hook("pre_tool_call", guard_tool_call)
     ctx.register_hook("kanban_task_claimed", block_violating_claim)
     ctx.register_hook("kanban_task_completed", hand_answer_back)
+    ctx.register_hook("on_kanban_task_updated", on_task_updated)
+    ctx.register_hook("on_kanban_worker_exited", on_worker_exited)
     ctx.register_command("crew", handler=handle_command,
                          description="Kanban crews: profiles, boards, who may call whom, returns.")
