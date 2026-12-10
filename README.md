@@ -53,6 +53,8 @@ most:
 /crew boards payments default,matt
 /crew can payments planner worker   # planner may call worker, in this crew only
 /crew return payments card reviewer # a finished card files a return card for reviewer
+/crew card payments --round execute  # the body's first line, assembled from the rules
+/crew status payments                # its boards, by status and by stage
 /crew rules payments check          # is the crew's rules file valid?
 /crew rules payments test t_abc123  # what would the rules say about this real card?
 /crew doctor                        # per-profile install and coverage

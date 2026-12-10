@@ -961,8 +961,16 @@ def run_external(spec: dict[str, Any], card: dict[str, Any], board: str,
     except (OSError, subprocess.SubprocessError) as exc:
         return [f"external check could not run: {exc}"]
     if result.returncode != 0:
-        detail = (result.stdout or "").strip() or (result.stderr or "").strip()
-        return [f"external check failed (rc={result.returncode}): {detail[:800]}"]
+        said = (getattr(result, "stdout", "") or "").strip()
+        err = (getattr(result, "stderr", "") or "").strip()
+        # A crash is not a verdict: a check that dies says nothing about the card, and the
+        # traceback read as "the card is wrong" sends the reader to fix the wrong thing.
+        crashed = ("Traceback (most recent call last)" in (said + err)) or (err and not said)
+        if crashed:
+            first = (err or said).splitlines()[0][:300]
+            return [f"the crew's own check CRASHED (exit {result.returncode}) — a bug in the "
+                    f"check, not a verdict on the card. {first}"]
+        return [f"external check refused (rc={result.returncode}): {(said or err)[:800]}"]
     return []
 
 
@@ -1405,7 +1413,12 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
                 # A blocked card says the round did not advance, and where each verdict would
                 # have led — the same map a finished card gets, at the moment it matters most.
                 exits = round_exits(crew_name, card_now)
+                seen = prior_refusals(board, task_id, [f["id"] for f in failures])
+                repeat = [f"'{rid}' {n} time(s)" for rid, n in seen.items() if n >= 2]
                 note = (format_failures(failures, board) + "\n"
+                        + (f"this card was already refused for {', '.join(repeat)} — when the "
+                           f"same rule keeps refusing the same card, check whether the rule or "
+                           f"the card is wrong before trying again.\n" if repeat else "")
                         + (f"this round did not advance.\n{exits}\n" if exits else "")
                         + files_state(crew_name, crew) + "\n"
                         + f"the shape the claim hands this card: "
@@ -1517,6 +1530,111 @@ ROUNDS (optional, per crew)
   A card writes round=<value> in its body. On completion the card gets a comment with both
   exits and the artifact. /crew rounds <crew> check  validates the table.
 """
+
+
+def prior_refusals(board: str, task_id: str, ids: list[str]) -> dict[str, int]:
+    """How many times this card was already refused, per rule id — read from its own thread."""
+    db = board_db(board)
+    if not db.exists() or not ids:
+        return {}
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = con.execute("select body from task_comments where task_id = ?",
+                               (task_id,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    counts: dict[str, int] = {}
+    for (body,) in rows:
+        text = str(body or "")
+        if "refused by rules" not in text:
+            continue
+        for rid in ids:
+            if f"rule '{rid}'" in text:
+                counts[rid] = counts.get(rid, 0) + 1
+    return counts
+
+
+def card_template(name: str, crew: dict[str, Any], round_value: str = "") -> str:
+    """The body's first line, assembled from what the crew's own rules require.
+
+    The plugin knows no field of any domain, so it does not invent the header: it reads which
+    tokens the rules demand (`body: contains "x="`) and prints exactly those, in rule order — the
+    shape that will pass, instead of a refusal that only says what is missing.
+    """
+    rules, errors = load_rules(name, crew)
+    if errors:
+        return "the rules file does not load — /crew rules %s check" % name
+    tokens: list[str] = []
+    needs_kind = False
+    for rule in rules:
+        for spec in (rule.get("assert") or []):
+            if not isinstance(spec, dict):
+                continue
+            text = str(spec.get("text") or "")
+            if spec.get("body") == "contains" and text.endswith("=") and text not in tokens:
+                tokens.append(text)
+            blob = f"{spec.get('pattern') or ''}{spec.get('matches') or ''}{text}"
+            if "kind=" in blob:
+                needs_kind = True
+    table, _ = load_rounds(name)
+    # What the card is, then which stage it is in: the two tokens a reader looks for first.
+    head = (["kind="] if needs_kind else []) + (["round="] if table else [])
+    tokens = head + [t for t in tokens if t not in head]
+    if not tokens:
+        return (f"crew '{name}': no rule requires a body token, so this crew has no header shape. "
+                f"Nothing to assemble.")
+    first = " · ".join(tokens)
+    lines = [f"crew '{name}' — first line of the body, as its own rules demand:", "", first, ""]
+    if round_value:
+        lines.append(f"with round={round_value} filled in:")
+        lines.append("")
+        lines.append(" · ".join(f"{t}{round_value}" if t == "round=" else t for t in tokens))
+        lines.append("")
+    if table:
+        accepted = ", ".join(sorted(table["rounds"]))
+        lines.append(f"round= accepts: {accepted}")
+        if round_value and round_value not in table["rounds"]:
+            lines.append(f"  note: '{round_value}' is NOT one of them")
+    lines.append("Fill the values, keep the tokens and the separators. "
+                 f"/crew rules {name} test t_<id> --seam claim proves it before you create.")
+    return "\n".join(line for line in lines if line != "" or True)
+
+
+def crew_status(name: str, crew: dict[str, Any]) -> str:
+    """One screen: what is on the crew's boards, by status and by stage.
+
+    Everything here is already in the board databases; the only thing missing was someone
+    adding it up.
+    """
+    boards = list(crew.get("boards") or [])
+    if not boards:
+        return f"crew '{name}': no boards. /crew boards {name} <b1,b2>"
+    statuses = ("todo", "ready", "running", "blocked", "review", "done", "triage", "scheduled")
+    lines = [f"crew '{name}' — {len(boards)} board(s)"]
+    for board in boards:
+        rows = cards_in(board, statuses)
+        if not rows:
+            lines.append(f"  {board}: no cards")
+            continue
+        counts: dict[str, int] = {}
+        stages: dict[str, int] = {}
+        for row in rows:
+            status = str(row.get("status") or "?")
+            counts[status] = counts.get(status, 0) + 1
+            stage = card_round(str(row.get("body") or "")) or "(no round=)"
+            stages[stage] = stages.get(stage, 0) + 1
+        summary = " · ".join(f"{n} {s}" for s, n in sorted(counts.items(), key=lambda kv: -kv[1]))
+        lines.append(f"  {board}: {len(rows)} card(s): {summary}")
+        by_stage = " · ".join(f"{s} {n}" for s, n in sorted(stages.items(), key=lambda kv: -kv[1]))
+        lines.append(f"    by round: {by_stage}")
+        blocked = [str(r["id"]) for r in rows if r.get("status") == "blocked"]
+        if blocked:
+            lines.append(f"    blocked: {', '.join(blocked[:8])}"
+                         + (f" (+{len(blocked) - 8})" if len(blocked) > 8 else ""))
+    return "\n".join(lines)
 
 
 def crew_warnings(name: str, crew: dict[str, Any]) -> list[str]:
@@ -1962,7 +2080,9 @@ USAGE = (
     "  /crew workers <name> <p1,p2,...> | - to let every member execute\n"
     "  /crew return <name> card <profile> | off\n"
     "  /crew rules <name> [help | init | check | test <card.json|t_xxx> [--seam] ]\n"
-    "  /crew rounds <name> [check]         the crew's stage table\n"
+    /crew rounds <crew> [check]        # the crew's stage table
+    /crew card <crew> [--round <x>]    # the body's first line, assembled from the rules
+    /crew status <crew>                # its boards, by status and by stage
     "  /crew help                          what a crew is, and what is enforced where\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew update [apply]                is this checkout behind origin? `apply` pulls it\n"
@@ -1984,6 +2104,8 @@ VERB_USAGE = {
     "rounds": "/crew rounds <crew> [check]  ·  /crew rounds help",
     "doctor": "/crew doctor",
     "update": "/crew update [apply]                 ·  is the checkout behind origin?",
+    "card": "/crew card <crew> [--round <stage>]      ·  the body's first line, from the rules",
+    "status": "/crew status <crew>                    ·  what is on its boards, by status and stage",
     "rm": "/crew rm <crew>",
     "help": "/crew help",
 }
@@ -2336,6 +2458,25 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
         if len(parts) < 3:
             return wrong("workers", "which crew, and who executes?")
         return _cmd_workers(crews, parts[1], parts[2])
+    if parts[0] in {"status", "where"}:
+        if len(parts) < 2:
+            return wrong("status", "which crew? /crew status <crew>")
+        if parts[1] not in crews:
+            return f"crew '{parts[1]}' does not exist\n  crews: /crew list"
+        return crew_status(parts[1], crews[parts[1]])
+
+    if parts[0] in {"card", "template"}:
+        if len(parts) < 2:
+            return wrong("card", "which crew? /crew card <crew> [--round <stage>]")
+        name = parts[1]
+        if name not in crews:
+            return f"crew '{name}' does not exist\n  crews: /crew list  ·  create: /crew new {name}"
+        stage = ""
+        if "--round" in parts:
+            index = parts.index("--round")
+            stage = parts[index + 1] if len(parts) > index + 1 else ""
+        return card_template(name, crews[name], stage)
+
     if parts[0] in {"update", "upgrade"}:
         return update_status(apply=len(parts) > 1 and parts[1] in {"apply", "now", "do"})
 

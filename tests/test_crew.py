@@ -821,6 +821,38 @@ class RulesTest(unittest.TestCase):
         self.assertIn("scoped by creator", joined)
         self.assertIn("without a fix", joined)
 
+    def test_card_template_assembles_the_tokens_the_rules_demand(self):
+        self._crew([{"id": "hdr", "scope": {"crew": "pay"},
+                     "assert": [{"body": "regex", "pattern": "^kind=(a|b)"},
+                                {"body": "contains", "text": "gate="},
+                                {"body": "contains", "text": "delivery="}],
+                     "because": "x", "fix": "y"}])
+        self._rounds(draft={})
+        out = crew.handle_command("card pay --round draft")
+        line = [l for l in out.splitlines() if " · " in l][1]
+        self.assertEqual(line, "kind= · round=draft · gate= · delivery=")
+        self.assertIn("round= accepts: draft", out)
+
+    def test_status_adds_up_the_board(self):
+        self._crew([])
+        self._board_db(status="blocked", body="kind=fix · round=execute")
+        out = crew.handle_command("status pay")
+        self.assertIn("1 card(s): 1 blocked", out)
+        self.assertIn("by round: execute 1", out)
+
+    def test_a_crashing_check_is_not_a_verdict(self):
+        self._crew([{"id": "ext", "scope": {"crew": "pay"},
+                     "external": {"cmd": "./boom.sh", "timeout_seconds": 5},
+                     "because": "x", "fix": "y"}])
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        script = home / "boom.sh"
+        script.write_text("#!/bin/sh\npython3 -c \"raise RuntimeError('boom')\"\n")
+        script.chmod(0o755)
+        out = crew.evaluate_rules("pay", crew.load()["pay"],
+                                  {"id": "t_1", "body": "x"}, "default", "claim")
+        self.assertIn("CRASHED", " ".join(out[0].get("problems") or []))
+
     def test_recent_measures_a_rules_file_against_real_cards(self):
         self._crew([self._rule()])
         self._board_db(max_runtime_seconds=0)
