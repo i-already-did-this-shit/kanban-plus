@@ -124,9 +124,11 @@ as if rounds did not exist.
              "red":   {"to": "author", "who": "crewmate"}}]}
 ```
 
-A card says `round=<value>` in its body, like `kind=`. When a card finishes, the plugin leaves a
-comment with both ways out and the artifact of that round — the map, never the decision: it does
-not read the artifact and does not guess a verdict. `who` is free text; the plugin does not know
+A card says `round=<value>` in its body, like `kind=`. When a card finishes, and when it is
+blocked at the claim, the plugin leaves a comment with both ways out and the artifact of that
+round — the map, never the decision: it does not read the artifact and does not guess a verdict.
+A blocked card says the round did not advance, which is the one thing a reader needs to know
+before deciding whether to fix the card or the rule. `who` is free text; the plugin does not know
 what a profile, a flow or an owner is and must not learn.
 
 ## The external check

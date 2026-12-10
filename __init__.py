@@ -1402,7 +1402,11 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
             card_now = card_view(row=row, board=board)
             failures = card_failures(crew_name, crew, card_now, board, seam="claim")
             if failures:
+                # A blocked card says the round did not advance, and where each verdict would
+                # have led — the same map a finished card gets, at the moment it matters most.
+                exits = round_exits(crew_name, card_now)
                 note = (format_failures(failures, board) + "\n"
+                        + (f"this round did not advance.\n{exits}\n" if exits else "")
                         + files_state(crew_name, crew) + "\n"
                         + f"the shape the claim hands this card: "
                           f"hermes kanban context {task_id}")

@@ -955,6 +955,19 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(crew.files_state("pay", crew.load()["pay"]),
                          "files: rules: 1 ok · rounds: 1 ok")
 
+    def test_a_blocked_card_says_the_round_did_not_advance_and_both_exits(self):
+        self._crew([{"id": "runtime", "scope": {"crew": "pay"},
+                     "assert": [{"arg": "max_runtime_seconds", "gte": 600}],
+                     "because": "x", "fix": "y"}])
+        self._rounds(execute={"artifact": "SUMMARY",
+                              "green": {"to": "reviewer", "who": "crewmate"},
+                              "red": {"to": "executor", "who": "crewmate"}})
+        self._board_db(max_runtime_seconds=0, body="kind=fix · round=execute")
+        joined = " ".join(" ".join(c) for c in self._claim())
+        self.assertIn("this round did not advance", joined)
+        self.assertIn("round=execute", joined)
+        self.assertIn("green → reviewer (crewmate)", joined)
+
     def test_claim_block_carries_the_file_state_and_the_context_hint(self):
         self._crew([self._rule()])
         self._board_db(max_runtime_seconds=0)
