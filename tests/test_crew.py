@@ -840,6 +840,37 @@ class RulesTest(unittest.TestCase):
         crew.handle_command("profiles pay exec")
         self.assertIn("next: /crew boards pay", crew.handle_command("profiles pay exec"))
 
+    def test_rules_init_and_rm_both_say_what_remains(self):
+        crew.handle_command("new pay")
+        crew.handle_command("profiles pay exec")
+        crew.handle_command("boards pay default")
+        out = crew.handle_command("rules pay init")
+        self.assertIn("next:", out)
+        gone = crew.handle_command("rm pay")
+        self.assertIn("the crew's home stays at", gone)
+        self.assertIn("remove it yourself", gone)
+
+    def test_a_workers_refusal_says_the_full_list_to_write(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        out = crew.handle_command("workers pay lead")
+        self.assertIn("not members of 'pay': lead", out)
+        self.assertIn("/crew profiles pay exec,lead", out)
+        self.assertIn("the full list, it replaces", out)
+
+    def test_round_is_not_promised_when_the_contract_has_none(self):
+        self._crew([{"id": "aceite", "scope": {"crew": "pay"},
+                     "assert": [{"body": "contains", "text": "aceite="}],
+                     "because": "x", "fix": "y"}])
+        out = crew.handle_command("card pay --round execute")
+        self.assertIn("no round= token", out)
+        self.assertIn("was ignored", out)
+        self.assertNotIn("with round=execute filled in", out)
+
+    def test_membership_is_a_full_list_and_says_so(self):
+        crew.save({"pay": {"profiles": [], "boards": ["default"]}})
+        out = crew.handle_command("profiles pay exec")
+        self.assertIn("the full list", out)
+
     def test_a_board_slug_that_does_not_exist_is_refused(self):
         crew.save({"pay": {"profiles": ["exec"], "boards": []}})
         out = crew.handle_command("boards pay nao-existe")

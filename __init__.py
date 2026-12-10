@@ -1768,10 +1768,15 @@ def card_template(name: str, crew: dict[str, Any], round_value: str = "") -> str
                 f"Nothing to assemble.")
     first = " · ".join(tokens)
     lines = [f"crew '{name}' — first line of the body, as its own rules demand:", "", first, ""]
-    if round_value:
+    if round_value and "round=" in tokens:
         lines.append(f"with round={round_value} filled in:")
         lines.append("")
         lines.append(" · ".join(f"{t}{round_value}" if t == "round=" else t for t in tokens))
+        lines.append("")
+    elif round_value:
+        # Saying "filled in" over a line that does not contain it is a false promise.
+        lines.append(f"note: this contract has no round= token — --round {round_value} was "
+                     f"ignored.")
         lines.append("")
     if table:
         accepted = ", ".join(sorted(table["rounds"]))
@@ -2459,7 +2464,8 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                         encoding="utf-8")
         problems = check_rules_file(name, crew)
         return (f"crew '{name}': wrote {path}" + ("" if not problems
-                else "\nBUT: " + "; ".join(problems)))
+                else "\nBUT: " + "; ".join(problems))
+                + f"\n{next_step(name, crews[name])}")
     if sub in {"check", "validate"}:
         problems = check_rules_file(name, crew)
         if not problems:
@@ -2579,8 +2585,11 @@ def _cmd_workers(crews: dict[str, dict[str, Any]], name: str, values: str) -> st
     items = [v.strip() for v in values.split(",") if v.strip()]
     outsiders = [p for p in items if p not in (crew.get("profiles") or [])]
     if outsiders:
+        members = crew.get("profiles") or []
         return (f"REFUSED — not members of '{name}': {', '.join(outsiders)}\n"
-                f"Members: {', '.join(crew.get('profiles') or []) or '(none)'}")
+                f"Members: {', '.join(members) or '(none)'}\n"
+                f"  fix: add them to the crew first — /crew profiles {name} "
+                f"{','.join(members + outsiders)}   (the full list, it replaces)")
     crew["workers"] = items
     save(crews)
     return f"crew '{name}': workers = {items}\n{next_step(name, crews[name])}"
@@ -2743,11 +2752,13 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
         if ghosts:
             note = (f"\nWARNING: no such profile on this machine: {', '.join(ghosts)} — a card "
                     f"assigned to it never runs.\n  create it: hermes profile create <name>")
-            return f"crew '{name}': profiles = {items}{note}\n{next_step(name, crews[name])}"
+            return (f"crew '{name}': profiles = {items}   (the full list — it replaces the "
+                f"previous membership){note}\n{next_step(name, crews[name])}")
         note = (f"\nWARNING: without kanban-plus (the rules do not apply there): "
                 f"{', '.join(missing)}\n  install: ln -s <checkout> <profile>/plugins/kanban-plus "
                 f"&& hermes -p <profile> plugins enable kanban-plus" if missing else "")
-        return f"crew '{name}': profiles = {items}{note}\n{next_step(name, crews[name])}"
+        return (f"crew '{name}': profiles = {items}   (the full list — it replaces the "
+                f"previous membership){note}\n{next_step(name, crews[name])}")
     if verb in {"rm", "remove", "delete"}:
         if not rest:
             return wrong("rm", "which crew? /crew rm needs a name")
@@ -2755,7 +2766,10 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
             return wrong("rm", f"crew '{rest[0]}' does not exist") + "\n  crews: /crew list"
         crews.pop(rest[0])
         save(crews)
-        return f"crew '{rest[0]}' removed"
+        home = crew_home(rest[0])
+        left = (f"\nthe crew's home stays at {home} — remove it yourself when you are sure: "
+                f"rm -rf {home}") if home.is_dir() else ""
+        return f"crew '{rest[0]}' removed{left}"
     return USAGE
 
 
