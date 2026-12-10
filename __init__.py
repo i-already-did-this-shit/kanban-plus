@@ -1683,6 +1683,7 @@ TEST BEFORE TRUSTING IT
   /crew rules <crew> check                     the file, field by field
   /crew rules <crew> test t_<id>               what the rules say about a REAL card
   /crew rules <crew> test t_<id> --seam claim  the same, with the shape the claim hands over
+  --seam takes create | claim | complete | update: one door, the same rules
   /crew rules <crew> test --blocked --summary  the whole backlog at once
   /crew rules <crew> test --recent 20          the last 20 real cards: what would be refused
   A rule proved only with a card you wrote yourself proves what you already believe.
@@ -2487,8 +2488,8 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         if "--seam" in parts:
             index = parts.index("--seam")
             seam = parts[index + 1] if len(parts) > index + 1 else "create"
-            if seam not in {"create", "claim"}:
-                return wrong("rules", "--seam takes create or claim")
+            if seam not in {"create", "claim", "complete", "update"}:
+                return wrong("rules", "--seam takes create, claim, complete or update")
         failures = card_failures(name, crew, card, board, seam)
         expected = parts[4].strip().lower() if len(parts) > 4 else ""
         verdict = ("refuse" if failures else "create")

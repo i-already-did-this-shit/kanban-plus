@@ -840,6 +840,18 @@ class RulesTest(unittest.TestCase):
         self.assertIn("1 card(s): 1 blocked", out)
         self.assertIn("by round: execute 1", out)
 
+    def test_the_test_command_proves_a_completion_rule(self):
+        """The crew proves its completion gate through the plugin's own door, not its script."""
+        self._crew([{"id": "needs-artifact", "scope": {"crew": "pay"},
+                     "when": {"seam": "complete"},
+                     "assert": [{"arg": "body", "matches": "ARTIFACT"}],
+                     "because": "x", "fix": "y"}])
+        self._board_db(body="kind=fix", status="running")
+        out = crew.handle_command("rules pay test t_1 --seam complete")
+        self.assertIn("would be REFUSED", out)
+        self.assertIn("needs-artifact", out)
+        self.assertIn("would be created", crew.handle_command("rules pay test t_1 --seam create"))
+
     def test_completion_is_refused_before_the_tool_call_records_it(self):
         self._crew([{"id": "needs-artifact", "scope": {"crew": "pay"},
                      "when": {"seam": "complete"},
