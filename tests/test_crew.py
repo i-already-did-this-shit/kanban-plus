@@ -896,6 +896,16 @@ class RulesTest(unittest.TestCase):
                                  "branch": "main", "running": "abc", "remote": "abc", "behind": 0})
         self.assertIn("last update check 8 day(s) ago", crew.update_notice())
 
+    def test_a_revision_that_no_longer_exists_carries_the_load_time(self):
+        """After a history rewrite, an old revision resolves to nothing — say when it loaded."""
+        crew._REV_RESOLVES = False
+        try:
+            text = crew.signed("refused")
+        finally:
+            crew._REV_RESOLVES = None
+        self.assertIn("not in this checkout", text)
+        self.assertIn("loaded", text)
+
     def test_revision_note_flags_a_process_older_than_the_checkout(self):
         """A plugin update moves files; a live gateway keeps the module it imported."""
         self.assertEqual(crew.revision_note("abc1234", "abc1234"), "revision: abc1234")

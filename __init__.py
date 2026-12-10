@@ -428,6 +428,7 @@ def doctor() -> str:
         state = update_notice() or ("up to date" if "up to date" in verdict
                                     else verdict.splitlines()[-1].strip())
         lines.append(f"update:   {state}")
+    lines.append(hooks_report())
     lines.append("profiles:")
     verdicts = [install_state(p) for p in all_profile_names()]
     for state in verdicts:
@@ -1234,6 +1235,7 @@ def _run_kanban(argv: list[str], what: str) -> None:
 
 
 def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any) -> None:
+    note_hook("pre_tool_call")
     """Refuse an assignment that names no board, an outsider, or a profile the caller may not call.
 
     Raises ``PermissionError``: ``pre_tool_call`` is fail-closed, so raising IS the block.
@@ -1334,6 +1336,7 @@ def block_and_tell(board: str, task_id: str, reason: str, what: str) -> None:
 
 def block_violating_claim(task_id: str = "", profile_name: str = "", board: str = "",
                           assignee: str = "", **_: Any) -> None:
+    note_hook("kanban_task_claimed")
     """Block a card that reached the dispatcher with a profile outside its crew.
 
     Covers the CLI and the dashboard, where no tool hook fires. Runs in the dispatcher right
@@ -1437,6 +1440,7 @@ def _plugin_rev() -> str:
 
 
 PLUGIN_REV = _plugin_rev()
+PLUGIN_LOADED_AT = time.time()
 
 
 RULES_HELP = """\
@@ -1557,6 +1561,55 @@ def crew_warnings(name: str, crew: dict[str, Any]) -> list[str]:
     return out
 
 
+def hooks_path() -> Path:
+    return data_home() / "kanban" / "hooks.json"
+
+
+def note_hook(hook: str, error: str = "") -> None:
+    """Record that a hook ran in THIS process, and what it failed at.
+
+    A hook that never fires and a hook that fires and fails look identical from outside: nothing
+    happens. This is the difference, written where `/crew doctor` can read it.
+    """
+    path = hooks_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    data[hook] = {"at": time.time(), "pid": os.getpid(), "error": error[:300]}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def hooks_report() -> str:
+    try:
+        data = json.loads(hooks_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "hooks:    no hook has run on this machine yet"
+    if not isinstance(data, dict) or not data:
+        return "hooks:    no hook has run on this machine yet"
+    now = time.time()
+    parts = []
+    for hook in ("pre_tool_call", "kanban_task_claimed", "kanban_task_completed"):
+        entry = data.get(hook) or {}
+        if not entry.get("at"):
+            parts.append(f"{hook.replace('kanban_task_', '')}: never")
+            continue
+        age = int(now - float(entry["at"]))
+        when = (f"{age}s" if age < 60 else f"{age // 60}m" if age < 3600
+                else f"{age // 3600}h" if age < 86400 else f"{age // 86400}d")
+        line = f"{hook.replace('kanban_task_', '')}: {when} ago (pid {entry.get('pid')})"
+        if entry.get("error"):
+            line += f" — LAST ERROR: {entry['error']}"
+        parts.append(line)
+    return "hooks:    " + " · ".join(parts)
+
+
 def update_cache_path() -> Path:
     return data_home() / "kanban" / "update.json"
 
@@ -1626,7 +1679,8 @@ def _git(args: list[str], directory: Path) -> tuple[int, str]:
     try:
         done = subprocess.run(["git", *args], cwd=str(directory), capture_output=True,
                               text=True, timeout=20)
-        return done.returncode, (done.stdout or done.stderr).strip()
+        text = getattr(done, "stdout", None) or getattr(done, "stderr", None) or ""
+        return done.returncode, str(text).strip()
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, str(exc)
 
@@ -1714,9 +1768,28 @@ def files_state(name: str, crew: dict[str, Any]) -> str:
     return "files: " + " · ".join(parts)
 
 
+def revision_in_checkout(rev: str) -> bool:
+    """Does this revision still exist here? After a history rewrite, old ones do not.
+
+    A signature printing a revision nobody can resolve answers nothing, so an unresolvable one
+    carries the moment the module was loaded instead — which is the fact that matters.
+    """
+    code, _ = _git(["cat-file", "-e", f"{rev}^{{commit}}"], plugin_dir())
+    return code == 0
+
+
+_REV_RESOLVES: Optional[bool] = None
+
+
 def signed(text: str) -> str:
     """Every message the plugin authors carries the revision that authored it."""
-    return f"[kanban-plus {PLUGIN_REV}] {text}"
+    global _REV_RESOLVES
+    if _REV_RESOLVES is None:            # one `git cat-file` per process, never per message
+        _REV_RESOLVES = revision_in_checkout(PLUGIN_REV)
+    if _REV_RESOLVES:
+        return f"[kanban-plus {PLUGIN_REV}] {text}"
+    stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(PLUGIN_LOADED_AT))
+    return f"[kanban-plus {PLUGIN_REV} loaded {stamp} — not in this checkout] {text}"
 
 
 def card_failures(name: str, crew: dict[str, Any], card: dict[str, Any],
@@ -1783,6 +1856,7 @@ def hand_answer_back(task_id: str = "", profile_name: str = "", board: str = "",
     if not task_id:
         return
     board = locate_board(task_id) or board or os.environ.get("HERMES_KANBAN_BOARD") or DEFAULT_BOARD
+    note_hook("kanban_task_completed")
     match = crew_for_board(board, load())
     if match is None:
         return
