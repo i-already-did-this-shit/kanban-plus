@@ -422,6 +422,17 @@ def doctor() -> str:
                  + ("" if code == 0
                     else "  (not a git checkout: /crew update cannot pull it)"))
     if code == 0:
+        cache = read_update_cache()
+        seen = str(cache.get("seen") or "")
+        if seen and seen != PLUGIN_REV:
+            since, _ = _git(["rev-list", "--count", f"{seen}..HEAD"], plugin_dir())
+            subjects, _ = _git(["log", "--oneline", "--no-decorate", f"{seen}..HEAD"],
+                               plugin_dir())
+            if since.isdigit() and int(since):
+                lines.append(f"new:      {since} commit(s) since you last looked ({seen}):")
+                for subject in subjects.splitlines()[:5]:
+                    lines.append(f"    {subject}")
+        write_update_cache({**cache, "seen": PLUGIN_REV})
         # doctor is a diagnostic and is run on purpose: this is where the update check is paid
         # for, so every ordinary command can repeat the answer without touching the network.
         verdict = update_status()
@@ -1395,7 +1406,8 @@ def guard_tool_call(tool_name: str = "", args: Optional[dict] = None, **kw: Any)
     if failures:
         raise PermissionError(
             signed(f"refused on board '{board}' — {len(failures)} rule(s):\n")
-            + format_failures(failures, board) + "\n" + files_state(crew_name, crew))
+            + format_failures(failures, board) + "\n" + files_state(crew_name, crew)
+            + (("\n" + hint) if (hint := template_hint(crew_name, crew, card)) else ""))
 
 
 def failures_path(name: str) -> Path:
@@ -1580,6 +1592,7 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
                 exits = round_exits(crew_name, card_now)
                 seen = prior_refusals(board, task_id, [f["id"] for f in failures])
                 repeat = [f"'{rid}' {n} time(s)" for rid, n in seen.items() if n >= 2]
+                hint = template_hint(crew_name, crew, card_now)
                 note = (format_failures(failures, board) + "\n"
                         + (f"this card was already refused for {', '.join(repeat)} — when the "
                            f"same rule keeps refusing the same card, check whether the rule or "
@@ -1587,7 +1600,8 @@ def block_violating_claim(task_id: str = "", profile_name: str = "", board: str 
                         + (f"this round did not advance.\n{exits}\n" if exits else "")
                         + files_state(crew_name, crew) + "\n"
                         + f"the shape the claim hands this card: "
-                          f"hermes kanban context {task_id}")
+                          f"hermes kanban context {task_id}"
+                        + (("\n" + hint) if hint else ""))
                 block_and_tell(board, task_id, note, f"block of {task_id} on board {board}")
             return
         workers = crew_workers(crew)
@@ -1801,6 +1815,45 @@ def crew_status(name: str, crew: dict[str, Any]) -> str:
             lines.append(f"    blocked: {', '.join(blocked[:8])}"
                          + (f" (+{len(blocked) - 8})" if len(blocked) > 8 else ""))
     return "\n".join(lines)
+
+
+def template_hint(name: str, crew: dict[str, Any], card: dict[str, Any]) -> str:
+    """The command that would have produced what the rule just refused, when there is one."""
+    rules, errors = load_rules(name, crew)
+    if errors or not rules:
+        return ""
+    wants_tokens = any(
+        isinstance(spec, dict) and spec.get("body") in {"contains", "regex"}
+        for rule in rules for spec in (rule.get("assert") or []))
+    if not wants_tokens:
+        return ""
+    stage = str(card.get("round") or "")
+    cmd = f"/crew card {name}" + (f" --round {stage}" if stage else "")
+    return f"  or: {cmd}   (prints the first line these rules demand)"
+
+
+def next_step(name: str, crew: dict[str, Any]) -> str:
+    """The one command that moves this crew forward, from the state it is actually in.
+
+    Guided by state, never by a script: a crew with no members needs members, a crew with no
+    contract needs a contract, and a crew that has both needs a card. One line, at the end of
+    whatever just changed.
+    """
+    members = crew.get("profiles") or []
+    boards = crew.get("boards") or []
+    if not members:
+        return f"next: /crew profiles {name} <p1,p2,...>"
+    if not boards:
+        return f"next: /crew boards {name} <board-slug>   (/crew find <text> searches slugs)"
+    rules, errors = load_rules(name, crew)
+    if errors:
+        return f"next: /crew rules {name} check   (the file does not load)"
+    if not rules:
+        return (f"next: /crew rules {name} init   (no card contract yet: every shape is accepted)"
+                f"  ·  or write {default_rules_path(name)}")
+    if not crew_workers(crew):
+        return f"next: /crew workers {name} <who executes>"
+    return f"next: /crew card {name}   (prints the first line your rules demand)"
 
 
 def crew_warnings(name: str, crew: dict[str, Any]) -> list[str]:
@@ -2026,7 +2079,7 @@ def update_status(apply: bool = False, directory: Optional[Path] = None) -> str:
                 f"  If it does hold work, keep it: the divergence is upstream's, and a pull here "
                 f"would drop local commits.")
     _, now = _git(["rev-parse", "--short", "HEAD"], home)
-    return (f"{head}\n  updated: {local} → {now} ({behind} commit(s)).\n"
+    return (f"{head}\n  updated: {local} → {now} ({behind} commit(s)):\n{newest}\n"
             f"  The files are current; a running process is not. `hermes plugins update` moves "
             f"the checkout\n  without rewiring a live gateway, so re-enable it to load the new "
             f"module:\n"
@@ -2046,6 +2099,8 @@ def files_state(name: str, crew: dict[str, Any]) -> str:
     parts = []
     if rules_errors:
         parts.append(f"rules: INVALID — {rules_errors[0]}")
+    elif not rules:
+        parts.append("rules: none (no card contract)")
     else:
         parts.append(f"rules: {len(rules)} ok")
     if round_errors:
@@ -2344,6 +2399,13 @@ def _cmd_return(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
 def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -> str:
     """`/crew boards <crew> <b1,b2,...>` — refuses a shared workdir or a duplicate name."""
     boards = all_boards()
+    # A slug nobody has is not a board: without this, a typo becomes a crew that owns nothing and
+    # looks configured.
+    unknown = [b for b in items if b not in boards]
+    if unknown:
+        near = ", ".join(sorted(boards)[:8]) or "(none)"
+        return (f"REFUSED — no board called {', '.join(unknown)}.\n"
+                f"  boards here: {near}\n  search: /crew find <text>")
     shared = [f"{b} and {workdir_clash(b, boards)}" for b in items if workdir_clash(b, boards)]
     if shared:
         return ("REFUSED — shared workdir: " + "; ".join(shared) +
@@ -2357,9 +2419,9 @@ def _cmd_boards(crews: dict[str, dict[str, Any]], name: str, items: list[str]) -
     taken = [b for b in items if b in others]
     crews[name]["boards"] = items
     save(crews)
-    note = (f"\nnote: {', '.join(taken)} already belong to another crew; first match wins"
+    note = (f"\nnote: {', '.join(taken)} already belong(s) to another crew; first match wins"
             if taken else "")
-    return f"crew '{name}': boards = {items}{note}"
+    return f"crew '{name}': boards = {items}{note}\n{next_step(name, crews[name])}"
 
 
 def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
@@ -2499,7 +2561,9 @@ def _cmd_rules(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                                           else "no rule refuses it"))
         if not failures:
             return f"would be created on board '{board}': no rule refuses it"
-        return f"would be REFUSED on board '{board}':\n" + format_failures(failures, board)
+        hint = template_hint(name, crew, card)
+        return (f"would be REFUSED on board '{board}':\n" + format_failures(failures, board)
+                + (("\n" + hint) if hint else ""))
     return describe_rules(name, crew)
 
 
@@ -2519,7 +2583,7 @@ def _cmd_workers(crews: dict[str, dict[str, Any]], name: str, values: str) -> st
                 f"Members: {', '.join(crew.get('profiles') or []) or '(none)'}")
     crew["workers"] = items
     save(crews)
-    return f"crew '{name}': workers = {items}"
+    return f"crew '{name}': workers = {items}\n{next_step(name, crews[name])}"
 
 
 def handle_command(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
@@ -2662,7 +2726,7 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
             return f"crew '{name}' already exists"
         crews[name] = {"profiles": [], "boards": []}
         save(crews)
-        return f"crew '{name}' created"
+        return f"crew '{name}' created\n{next_step(name, crews[name])}"
     if verb in {"profiles", "boards"}:
         if len(rest) < 2:
             return USAGE
@@ -2675,9 +2739,15 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
         crews[name]["profiles"] = items
         save(crews)
         missing = coverage(crews[name])
+        ghosts = [p for p in items if not home_of(p).is_dir()]
+        if ghosts:
+            note = (f"\nWARNING: no such profile on this machine: {', '.join(ghosts)} — a card "
+                    f"assigned to it never runs.\n  create it: hermes profile create <name>")
+            return f"crew '{name}': profiles = {items}{note}\n{next_step(name, crews[name])}"
         note = (f"\nWARNING: without kanban-plus (the rules do not apply there): "
-                f"{', '.join(missing)}" if missing else "")
-        return f"crew '{name}': profiles = {items}{note}"
+                f"{', '.join(missing)}\n  install: ln -s <checkout> <profile>/plugins/kanban-plus "
+                f"&& hermes -p <profile> plugins enable kanban-plus" if missing else "")
+        return f"crew '{name}': profiles = {items}{note}\n{next_step(name, crews[name])}"
     if verb in {"rm", "remove", "delete"}:
         if not rest:
             return wrong("rm", "which crew? /crew rm needs a name")

@@ -833,6 +833,34 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(line, "kind= · round=draft · gate= · delivery=")
         self.assertIn("round= accepts: draft", out)
 
+    def test_a_new_crew_says_what_to_do_next(self):
+        out = crew.handle_command("new pay")
+        self.assertIn("crew 'pay' created", out)
+        self.assertIn("next: /crew profiles pay", out)
+        crew.handle_command("profiles pay exec")
+        self.assertIn("next: /crew boards pay", crew.handle_command("profiles pay exec"))
+
+    def test_a_board_slug_that_does_not_exist_is_refused(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": []}})
+        out = crew.handle_command("boards pay nao-existe")
+        self.assertIn("REFUSED — no board called nao-existe", out)
+        self.assertIn("/crew find", out)
+
+    def test_a_profile_that_does_not_exist_is_named(self):
+        crew.save({"pay": {"profiles": [], "boards": ["default"]}})
+        out = crew.handle_command("profiles pay fantasma")
+        self.assertIn("no such profile on this machine: fantasma", out)
+        self.assertIn("hermes profile create", out)
+
+    def test_a_refusal_points_at_the_command_that_produces_the_fix(self):
+        self._crew([{"id": "hdr", "scope": {"crew": "pay"},
+                     "assert": [{"body": "contains", "text": "aceite="}],
+                     "because": "x", "fix": "y"}])
+        out = crew.handle_command("rules pay test " + self._card_file(
+            {"title": "t", "body": "sem nada", "assignee": "exec", "board": "default"}) + " refuse")
+        self.assertIn("/crew card pay", out)
+        self.assertIn("prints the first line", out)
+
     def test_status_adds_up_the_board(self):
         self._crew([])
         self._board_db(status="blocked", body="kind=fix · round=execute")
