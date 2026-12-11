@@ -2859,6 +2859,21 @@ def source_dir(source: dict[str, str]) -> Path:
     return Path(declared).expanduser() if declared else data_home() / "kanban" / "crews-repo"
 
 
+def gh_token() -> str:
+    """The token ``gh`` is signed in with, when the GitHub CLI is here and authenticated.
+
+    Optional by design: a machine without gh falls through to whatever git already uses, and a
+    machine with it gets the same token the person already gave the CLI — no second secret.
+    """
+    try:
+        done = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if getattr(done, "returncode", 1) != 0:
+        return ""
+    return (getattr(done, "stdout", "") or "").strip()
+
+
 def token_for(source: dict[str, str]) -> str:
     """The token this source runs with: the named environment variable first, then the store.
 
@@ -2871,7 +2886,10 @@ def token_for(source: dict[str, str]) -> str:
         value = os.environ.get(variable, "").strip()
         if value:
             return value
-    return str(source.get("token") or "").strip()
+    stored = str(source.get("token") or "").strip()
+    if stored:
+        return stored
+    return gh_token()
 
 
 def authenticated(url: str, token: str) -> str:
@@ -2896,8 +2914,9 @@ def git_error(action: str, output: str, token: str) -> str:
              else "write access (Contents: write) to push a crew")
     said = redact(output.strip(), token).splitlines()
     detail = f"\n  git said: {said[0]}" if said else ""
-    hint = ("\n  the token in use may be read-only, expired, or not scoped to this repository: "
-            "an import needs read, an export needs write")
+    hint = ("\n  what supplies the token: --token-env <NAME>, --token <VALUE>, a signed-in "
+            "`gh auth login`, or this machine's git credential — an import needs read, "
+            "an export needs write")
     return f"REFUSED — git {action} failed. It needs {needs}.{detail}{hint}"
 
 
@@ -3202,6 +3221,10 @@ def ensure_clone(source: dict[str, str]) -> tuple[Path, str]:
                         directory.parent)
     if code != 0:
         return directory, git_error("clone", out, token)
+    # git clone writes the URL it was given into .git/config, credentials and all. Put the
+    # clean one back: the token rides the command, never the clone.
+    if token and authenticated(url, token) != url:
+        run_git(["remote", "set-url", "origin", url], directory)
     return directory, ""
 
 
@@ -3244,8 +3267,11 @@ def _cmd_source(parts: list[str]) -> str:
                     + ("(set)" if os.environ.get(variable) else "(NOT set on this machine)"))
         elif source.get("token"):
             auth = f"token stored in {source_path()} (0600)"
+        elif gh_token():
+            auth = "gh — the token `gh auth` is signed in with (read or write, as it has)"
         else:
-            auth = "no token declared — git uses this machine's credential"
+            auth = ("nothing declared and gh is not signed in — git uses this machine's "
+                    "credential")
         return (f"source: {source['url']} · branch {source.get('branch') or DEFAULT_BRANCH}\n"
                 f"  auth:  {auth}\n"
                 f"  clone: {directory} ({'cloned' if cloned else 'cloned on first use'})\n"

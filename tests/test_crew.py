@@ -1885,5 +1885,57 @@ class RulesTest(unittest.TestCase):
             self.assertIn(f"did you mean '{real}'?", said)
 
 
+
+    # --- gh, when the machine is signed in with it
+
+    def _fake_gh(self, body: str) -> str:
+        binary = Path(self.tmp.name) / "bin"
+        binary.mkdir(exist_ok=True)
+        script = binary / "gh"
+        script.write_text("#!/bin/sh\n" + body)
+        script.chmod(0o755)
+        return str(binary)
+
+    def test_gh_is_used_when_nothing_else_is_declared(self):
+        path = self._fake_gh("echo tok-from-gh\n")
+        with mock.patch.dict(os.environ, {"PATH": path + os.pathsep + os.environ.get("PATH", "")}):
+            self.assertEqual(crew.gh_token(), "tok-from-gh")
+            self.assertEqual(crew.token_for({}), "tok-from-gh")
+
+    def test_a_declared_token_wins_over_gh(self):
+        path = self._fake_gh("echo tok-from-gh\n")
+        with mock.patch.dict(os.environ, {"PATH": path + os.pathsep + os.environ.get("PATH", "")}):
+            self.assertEqual(crew.token_for({"token": "stored"}), "stored")
+            with mock.patch.dict(os.environ, {"T": "fromenv"}):
+                self.assertEqual(crew.token_for({"token": "stored", "token_env": "T"}), "fromenv")
+
+    def test_a_failing_gh_is_silence_not_an_error(self):
+        path = self._fake_gh("echo 'not logged in' >&2\nexit 1\n")
+        with mock.patch.dict(os.environ, {"PATH": path + os.pathsep + os.environ.get("PATH", "")}):
+            self.assertEqual(crew.gh_token(), "")
+            self.assertEqual(crew.token_for({}), "")
+
+    def test_no_gh_on_the_machine_is_not_a_crash(self):
+        with mock.patch.dict(os.environ, {"PATH": str(Path(self.tmp.name) / "empty-bin")}):
+            self.assertEqual(crew.gh_token(), "")
+
+    def test_the_clone_never_keeps_the_token_from_the_url_it_cloned(self):
+        calls = []
+
+        def fake_git(args, cwd, timeout=None):
+            calls.append(list(args))
+            return (0, "")
+
+        with mock.patch.object(crew, "run_git", fake_git):
+            directory, error = crew.ensure_clone({"url": "https://github.com/o/r.git",
+                                                  "branch": "main", "token": "sekrit"})
+        self.assertEqual(error, "")
+        cloned = [c for c in calls if c and c[0] == "clone"]
+        self.assertEqual(len(cloned), 1)
+        self.assertIn("x-access-token:sekrit@github.com", cloned[0][-2])
+        self.assertTrue(any(c[:3] == ["remote", "set-url", "origin"] and c[-1].endswith("o/r.git")
+                            and "sekrit" not in c[-1] for c in calls), calls)
+
+
 if __name__ == "__main__":
     unittest.main()

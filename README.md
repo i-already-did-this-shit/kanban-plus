@@ -85,19 +85,25 @@ Cards never travel: a bundle is configuration.
 /crew import --pull payments                                # from the declared repository
 ```
 
-The source holds a repository, a branch, and whichever token you hand it — named through an
-environment variable (`--token-env CREWS_TOKEN`, the shape that keeps it out of files) or stored
-in the source file, mode 0600 (`--token …`). The token is yours to choose, and it needs the
-permission of the action being taken:
+The source holds a repository and a branch. The token is the caller's, and it is looked for in
+this order:
+
+1. `--token-env CREWS_TOKEN` — the name of an environment variable (the shape that keeps it out of files);
+2. `--token …` — stored in the source file, mode 0600;
+3. **`gh`** — if the GitHub CLI is signed in (`gh auth login`), its token is used;
+4. otherwise git's own credential (a helper, a deploy key, an SSH agent).
+
+Whichever it is, it needs the permission of the action being taken:
 
 | action | permission on that repository |
 |---|---|
 | `/crew import --pull` | Contents: **read** |
 | `/crew export --push` | Contents: **write** |
 
-The token rides only the git command that needs it (as credentials in an ephemeral URL); it is
-never written into the clone's remote, never printed back — messages redact it — and when GitHub
-refuses, the refusal names what that action required and quotes what git said.
+The token rides only the git command that needs it — as credentials in an ephemeral URL — and the
+clone is put back to its clean URL right after, so `.git/config` never keeps it. No message prints
+it: they redact it, and when GitHub refuses, the refusal names what that action required and
+quotes what git said.
 
 Import validates before it registers anything: a bundle in another format, a rule that cannot
 fire, a board that already belongs to another crew, or a crew that exists without `--force` is
