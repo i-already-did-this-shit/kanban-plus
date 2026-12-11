@@ -1856,6 +1856,10 @@ class RulesTest(unittest.TestCase):
         clone = crew.source_dir(crew.load_source())
         config = (clone / ".git" / "config").read_text()
         self.assertNotIn("sekrit", config)
+        # the push went by URL: the tracking ref must be brought up, or status lies "ahead"
+        status = subprocess.run(["git", "-C", str(clone), "status", "-sb"],
+                                capture_output=True, text=True).stdout
+        self.assertNotIn("[ahead", status)
 
 
 

@@ -3352,6 +3352,9 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                             directory)
         if code != 0:
             return git_error("push", out, token)
+        # The push went by URL, so the clone's own tracking ref did not move with it: fetch, or
+        # the next `git status` claims the work is still local.
+        run_git(["fetch", "origin"], directory)
         return (f"crew '{slug}' exported to {directory / slug} and pushed\n"
                 f"  branch {source.get('branch') or DEFAULT_BRANCH} · {len(files)} file(s)")
 
