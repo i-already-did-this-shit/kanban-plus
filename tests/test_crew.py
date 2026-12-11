@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -1608,6 +1609,185 @@ class RulesTest(unittest.TestCase):
         out = crew.handle_command("rules pay")
         self.assertIn(str(self.rules), out)
         self.assertIn("1. runtime-required", out)
+
+
+
+    # --- bundles: export and import
+
+    def _packed_crew(self):
+        """A crew with everything that travels: rules, rounds and the script a rule calls."""
+        name = "payments"
+        store = {name: {"profiles": ["worker", "reviewer"], "boards": ["default"]}}
+        crew.save(store)
+        store = crew.load()
+        store[name]["can_call"] = {"worker": ["reviewer"]}
+        store[name]["return"] = {"mode": "card", "to": "worker"}
+        store[name]["workers"] = ["reviewer"]
+        crew.save(store)
+        home = crew.crew_home(name)
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": [
+            {"id": "kind-required", "assert": [{"body": "contains", "text": "kind="}],
+             "because": "a card says what it is", "fix": "add kind="},
+            {"id": "reviewer-says-what", "scope": {"assignee": "reviewer"},
+             "assert": [{"body": "contains", "text": "round="}], "because": "the reviewer needs a stage"},
+        ]}))
+        (home / "rounds.json").write_text(json.dumps({"require_round": True, "rounds": [
+            {"round": "review", "artifact": "REVIEW.md",
+             "green": {"to": "owner"}, "red": {"to": "author"}}]}))
+        (home / "check.sh").write_text("#!/bin/sh\nexit 0\n")
+        (home / "rules.json").write_text(json.dumps({"rules": [
+            {"id": "kind-required", "assert": [{"body": "contains", "text": "kind="}],
+             "because": "a card says what it is", "fix": "add kind="},
+            {"id": "reviewer-says-what", "scope": {"assignee": "reviewer"},
+             "assert": [{"body": "contains", "text": "round="}], "because": "the reviewer needs a stage"},
+            {"id": "scripted", "external": {"cmd": "./check.sh", "cwd": "crew_home", "timeout_seconds": 5},
+             "because": "the crew's own script"},
+        ]}))
+        return name
+
+    def test_export_then_import_brings_the_crew_back(self):
+        name = self._packed_crew()
+        out = Path(self.tmp.name) / "bundles"
+        said = crew.handle_command(f"export {name} --to {out}")
+        self.assertIn("exported", said)
+        bundle = out / name
+        for entry in ("bundle.json", "crew.json", "rules.json", "rounds.json", "check.sh"):
+            self.assertTrue((bundle / entry).is_file(), entry)
+        crew.save({})
+        (crew.crew_home(name) / "rules.json").unlink()
+        (crew.crew_home(name) / "rounds.json").unlink()
+        said = crew.handle_command(f"import {bundle}")
+        self.assertIn("imported", said)
+        back = crew.load()[name]
+        self.assertEqual(back["profiles"], ["worker", "reviewer"])
+        self.assertEqual(back["can_call"], {"worker": ["reviewer"]})
+        self.assertEqual(back["return"], {"mode": "card", "to": "worker"})
+        self.assertEqual(back["workers"], ["reviewer"])
+        home = crew.crew_home(name)
+        self.assertEqual(len(json.loads((home / "rules.json").read_text())["rules"]), 3)
+        self.assertTrue((home / "rounds.json").is_file())
+        self.assertTrue((home / "check.sh").is_file())
+
+    def test_import_refuses_a_board_that_belongs_to_another_crew(self):
+        name = self._packed_crew()
+        out = Path(self.tmp.name) / "bundles"
+        crew.handle_command(f"export {name} --to {out}")
+        crew.save({"other": {"profiles": ["x"], "boards": ["default"]}})
+        said = crew.handle_command(f"import {out / name} --into {name} --force")
+        self.assertIn("REFUSED", said)
+        self.assertIn("already belongs to crew 'other'", said)
+
+    def test_import_refuses_an_existing_crew_without_force(self):
+        name = self._packed_crew()
+        out = Path(self.tmp.name) / "bundles"
+        crew.handle_command(f"export {name} --to {out}")
+        said = crew.handle_command(f"import {out / name}")
+        self.assertIn("REFUSED", said)
+        self.assertIn("--force", said)
+
+    def test_import_refuses_invalid_rules_before_writing(self):
+        name = self._packed_crew()
+        out = Path(self.tmp.name) / "bundles"
+        crew.handle_command(f"export {name} --to {out}")
+        (out / name / "rules.json").write_text(json.dumps({"rules": [{"assert": {}}]}))
+        crew.save({})
+        said = crew.handle_command(f"import {out / name}")
+        self.assertIn("REFUSED", said)
+        self.assertIn("no id", said)
+        self.assertEqual(crew.load(), {})
+
+    def test_bundle_in_another_format_is_refused_with_the_reason(self):
+        target = Path(self.tmp.name) / "x"
+        target.mkdir()
+        (target / "bundle.json").write_text(json.dumps({"format": "nope", "version": 1}))
+        said = crew.handle_command(f"import {target}")
+        self.assertIn("REFUSED", said)
+        self.assertIn("format is 'nope'", said)
+
+    def test_a_member_bundle_carries_its_edges_and_its_rules(self):
+        name = self._packed_crew()
+        out = Path(self.tmp.name) / "bundles"
+        said = crew.handle_command(f"export {name} reviewer --to {out}")
+        self.assertIn("exported", said)
+        member = json.loads((out / f"{name}-reviewer" / "member.json").read_text())
+        self.assertEqual(member["profile"], "reviewer")
+        self.assertTrue(member["worker"])
+        self.assertEqual(member["can_call"], {"worker": ["reviewer"]})
+        rules = json.loads((out / f"{name}-reviewer" / "rules.json").read_text())["rules"]
+        self.assertEqual([r["id"] for r in rules], ["reviewer-says-what"])
+
+    def test_importing_a_member_adds_it_to_an_existing_crew(self):
+        name = self._packed_crew()
+        out = Path(self.tmp.name) / "bundles"
+        crew.handle_command(f"export {name} reviewer --to {out}")
+        crew.save({name: {"profiles": ["worker"], "boards": ["default"]}})
+        said = crew.handle_command(f"import {out / f'{name}-reviewer'} --into {name}")
+        self.assertIn("added", said)
+        store = crew.load()[name]
+        self.assertEqual(store["profiles"], ["worker", "reviewer"])
+        self.assertEqual(store["workers"], ["reviewer"])
+
+    def test_export_without_a_destination_names_the_way_out(self):
+        name = self._packed_crew()
+        said = crew.handle_command(f"export {name}")
+        self.assertIn("--to", said)
+        self.assertIn("--push", said)
+
+    def test_source_is_declared_read_and_cleared(self):
+        said = crew.handle_command("source")
+        self.assertIn("no source declared", said)
+        crew.handle_command("source https://github.com/org/crews --branch main")
+        said = crew.handle_command("source")
+        self.assertIn("https://github.com/org/crews", said)
+        self.assertIn("main", said)
+        crew.handle_command("source off")
+        self.assertIn("no source declared", crew.handle_command("source"))
+
+    def test_source_refuses_something_that_is_not_a_url(self):
+        said = crew.handle_command("source ./local-dir")
+        self.assertIn("does not look like a git URL", said)
+
+    def test_push_and_pull_through_a_real_repository(self):
+        """The whole promise: export pushes, a fresh machine pulls and imports."""
+        name = self._packed_crew()
+        remote = Path(self.tmp.name) / "remote.git"
+        seed = Path(self.tmp.name) / "seed"
+        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+        subprocess.run(["git", "clone", "-q", str(remote), str(seed)], check=True)
+        for key, value in (("user.name", "t"), ("user.email", "t@localhost")):
+            subprocess.run(["git", "-C", str(seed), "config", key, value], check=True)
+        (seed / "README.md").write_text("bundles\n")
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-qm", "start"], check=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:main"], check=True)
+
+        crew.handle_command(f"source file://{remote} --branch main")
+        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@localhost",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@localhost"}
+        with mock.patch.dict(os.environ, identity):
+            said = crew.handle_command(f"export {name} --push")
+        self.assertIn("pushed", said, said)
+
+        # a second machine: same plugin, empty store, its own data home
+        other = Path(self.tmp.name) / "other"
+        other.mkdir()
+        with mock.patch.dict(os.environ, {"HERMES_CREW_FILE": str(other / "crews.json"),
+                                          "HERMES_REAL_HOME": str(other)}):
+            crew.save({})
+            # the source is declared per machine, so the second one declares it too
+            crew.handle_command(f"source file://{remote} --branch main")
+            said = crew.handle_command(f"import --pull {name}")
+            self.assertIn("imported", said, said)
+            self.assertEqual(crew.load()[name]["profiles"], ["worker", "reviewer"])
+            self.assertTrue((crew.crew_home(name) / "rules.json").is_file())
+
+    def test_export_to_a_file_path_says_where_it_went(self):
+        name = self._packed_crew()
+        out = Path(self.tmp.name) / "b"
+        said = crew.handle_command(f"export {name} --to {out}")
+        self.assertIn(str(out / name), said)
+        self.assertIn("import it anywhere", said)
 
 
 if __name__ == "__main__":

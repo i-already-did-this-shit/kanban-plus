@@ -2344,6 +2344,9 @@ USAGE = (
     "  /crew help                          what a crew is, and what is enforced where\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew update [apply]                is this checkout behind origin? `apply` pulls it\n"
+    "  /crew source [<git-url> [--branch <name>] | off]\n"
+    "  /crew export <crew> [<member>] [--to <dir> | --push]\n"
+    "  /crew import <dir> [--into <crew>] [--force]  |  /crew import --pull <crew>\n"
     "  /crew rm <name>"
 )
 
@@ -2365,6 +2368,9 @@ VERB_USAGE = {
     "card": "/crew card <crew> [--round <stage>]      ·  the body's first line, from the rules",
     "status": "/crew status <crew>                    ·  what is on its boards, by status and stage",
     "rm": "/crew rm <crew>",
+    "source": "/crew source [<git-url> [--branch <name>] | off]",
+    "export": "/crew export <crew> [<member>] [--to <dir> | --push]",
+    "import": "/crew import <dir> [--into <crew>] [--force]  ·  /crew import --pull <crew>",
     "help": "/crew help",
 }
 
@@ -2754,6 +2760,13 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
     if parts[0] == "doctor":
         return doctor()
 
+    if parts[0] == "source":
+        return _cmd_source(parts)
+    if parts[0] == "export":
+        return _cmd_export(crews, parts)
+    if parts[0] == "import":
+        return _cmd_import(crews, parts)
+
     verb, rest = parts[0], parts[1:]
     if verb not in VERB_USAGE:
         close = difflib.get_close_matches(verb, list(VERB_USAGE), n=1)
@@ -2803,6 +2816,486 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
                 f"rm -rf {home}") if home.is_dir() else ""
         return f"crew '{rest[0]}' removed{left}"
     return USAGE
+
+
+# ---------------------------------------------------------------- bundles: moving a crew
+
+
+BUNDLE_FORMAT = "kanban-plus/crew"
+BUNDLE_VERSION = 1
+CREW_FIELDS = ("profiles", "boards", "can_call", "return", "workers")
+DEFAULT_BRANCH = "main"
+GIT_TIMEOUT = 120
+
+
+def source_path() -> Path:
+    """Where the cloud source is declared: ``<data home>/kanban/crews-source.json``.
+
+    One file, one place, like the rules. It holds the repository and the branch — never a
+    token: the plugin calls git, and git uses the credential helper this machine already has.
+    """
+    return data_home() / "kanban" / "crews-source.json"
+
+
+def load_source() -> dict[str, str]:
+    """The declared source, or ``{}``. A broken file means no source, never a crash."""
+    try:
+        data = json.loads(source_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_source(data: dict[str, str]) -> None:
+    path = source_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def source_dir(source: dict[str, str]) -> Path:
+    """The clone this machine keeps of the source. Derived, so it cannot point elsewhere."""
+    declared = str(source.get("dir") or "").strip()
+    return Path(declared).expanduser() if declared else data_home() / "kanban" / "crews-repo"
+
+
+def run_git(args: list[str], cwd: Path, timeout: int = GIT_TIMEOUT) -> tuple[int, str]:
+    """Run git and hand back what it said. The plugin never holds a credential itself."""
+    try:
+        done = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                              timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    text = (getattr(done, "stdout", "") or getattr(done, "stderr", "") or "").strip()
+    return getattr(done, "returncode", 1), str(text)
+
+
+def crew_record(crew: dict[str, Any]) -> dict[str, Any]:
+    """The part of a crew that travels: membership and wiring, never its cards."""
+    return {field: crew[field] for field in CREW_FIELDS if crew.get(field)}
+
+
+def crew_scripts(name: str) -> list[str]:
+    """Files the crew's rules call by bare name, so they travel with the rules."""
+    path = crew_home(name) / "rules.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    rules = document.get("rules") if isinstance(document, dict) else None
+    found: set[str] = set()
+    for rule in rules or []:
+        external = rule.get("external") if isinstance(rule, dict) else None
+        command = external.get("cmd") if isinstance(external, dict) else None
+        if not isinstance(command, str):
+            continue
+        first = command.strip().split(" ")[0].lstrip("./")
+        if first and "/" not in first and (crew_home(name) / first).is_file():
+            found.add(first)
+    return sorted(found)
+
+
+def member_rules(name: str, member: str) -> dict[str, Any]:
+    """The rules that name this member in their scope — a crewmate travels with its own rules."""
+    path = crew_home(name) / "rules.json"
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rules = document.get("rules") if isinstance(document, dict) else None
+    chosen = []
+    for rule in rules or []:
+        scope = rule.get("scope") if isinstance(rule, dict) else None
+        if isinstance(scope, dict) and member in {str(value) for value in scope.values()}:
+            chosen.append(rule)
+    if not chosen:
+        return {}
+    return {**document, "rules": chosen}
+
+
+def bundle_files(name: str, crews: dict[str, dict[str, Any]], member: str = "") -> dict[str, str]:
+    """Every file of a bundle, by name, ready to be written anywhere."""
+    crew = crews[name]
+    files: dict[str, str] = {}
+    meta: dict[str, Any] = {
+        "format": BUNDLE_FORMAT,
+        "version": BUNDLE_VERSION,
+        "kind": "crewmate" if member else "crew",
+        "crew": name,
+        "exported_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "plugin": PLUGIN_REV,
+    }
+    if member:
+        people = crew.get("profiles") or []
+        if member not in people:
+            raise ValueError(f"'{member}' is not a member of '{name}'. "
+                             f"Members: {', '.join(people) or '-'}")
+        edges = {caller: targets for caller, targets in (crew.get("can_call") or {}).items()
+                 if caller == member or member in (targets or [])}
+        returned = crew.get("return") or {}
+        files["member.json"] = json.dumps({
+            "profile": member,
+            "worker": member in (crew.get("workers") or []),
+            "can_call": edges,
+            "return": returned if str(returned.get("to") or "") == member else {},
+        }, indent=2) + "\n"
+        rules = member_rules(name, member)
+        if rules:
+            files["rules.json"] = json.dumps(rules, indent=2) + "\n"
+        meta["member"] = member
+    else:
+        files["crew.json"] = json.dumps(crew_record(crew), indent=2) + "\n"
+        for extra in ("rules.json", "rounds.json"):
+            path = crew_home(name) / extra
+            if path.is_file():
+                files[extra] = path.read_text(encoding="utf-8")
+    for script in crew_scripts(name):
+        files[script] = (crew_home(name) / script).read_text(encoding="utf-8")
+    files["bundle.json"] = json.dumps(meta, indent=2) + "\n"
+    return files
+
+
+def write_bundle(files: dict[str, str], directory: Path) -> None:
+    """Write a bundle where it was asked to go, replacing what was there."""
+    if directory.is_dir():
+        for entry in directory.iterdir():
+            if entry.is_file():
+                entry.unlink()
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in files.items():
+        (directory / name).write_text(text, encoding="utf-8")
+
+
+def read_bundle(directory: Path) -> tuple[dict[str, Any], dict[str, str]]:
+    """A bundle from disk: its manifest and its files. Raises ValueError with the reason."""
+    manifest = directory / "bundle.json"
+    if not manifest.is_file():
+        raise ValueError(f"{directory} is not a bundle: no bundle.json inside")
+    try:
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{manifest}: not readable as JSON — {exc}") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"{manifest}: the top level must be an object")
+    if meta.get("format") != BUNDLE_FORMAT:
+        raise ValueError(f"{manifest}: format is '{meta.get('format')}', not '{BUNDLE_FORMAT}'")
+    if meta.get("version") != BUNDLE_VERSION:
+        raise ValueError(f"{manifest}: version {meta.get('version')} — this plugin reads "
+                         f"version {BUNDLE_VERSION}")
+    if meta.get("kind") not in {"crew", "crewmate"}:
+        raise ValueError(f"{manifest}: kind must be 'crew' or 'crewmate', not '{meta.get('kind')}'")
+    files = {path.name: path.read_text(encoding="utf-8")
+             for path in directory.iterdir() if path.is_file()}
+    return meta, files
+
+
+def _member_document(files: dict[str, str]) -> dict[str, Any]:
+    if "member.json" not in files:
+        raise ValueError("the bundle has no member.json")
+    try:
+        data = json.loads(files["member.json"])
+    except ValueError as exc:
+        raise ValueError(f"member.json: not readable as JSON — {exc}") from exc
+    if not isinstance(data, dict) or not str(data.get("profile") or "").strip():
+        raise ValueError("member.json: it needs a 'profile' name")
+    return data
+
+
+def import_crew(name: str, files: dict[str, str], crews: dict[str, dict[str, Any]],
+                force: bool = False) -> str:
+    """Take a crew bundle into this machine, validating before writing anything."""
+    if "crew.json" not in files:
+        return f"REFUSED — the bundle for '{name}' has no crew.json"
+    try:
+        record = json.loads(files["crew.json"])
+    except ValueError as exc:
+        return f"REFUSED — crew.json is not readable as JSON: {exc}"
+    if not isinstance(record, dict):
+        return "REFUSED — crew.json: the top level must be an object"
+    people = record.get("profiles")
+    boards = record.get("boards") or []
+    if not isinstance(people, list) or not all(isinstance(p, str) for p in people):
+        return "REFUSED — crew.json: 'profiles' must be a list of names"
+    if not isinstance(boards, list) or not all(isinstance(b, str) for b in boards):
+        return "REFUSED — crew.json: 'boards' must be a list of slugs"
+
+    for board in boards:
+        owner = crew_for_board(board, {k: v for k, v in crews.items() if k != name})
+        if owner:
+            return (f"REFUSED — board '{board}' already belongs to crew '{owner[0]}'.\n"
+                    f"  a board has one crew: remove it from '{owner[0]}' first, or import into "
+                    f"a crew that does not claim it")
+    if name in crews and not force:
+        return (f"REFUSED — crew '{name}' already exists on this machine.\n"
+                f"  import replaces it: /crew import <path> --force\n"
+                f"  or import beside it: /crew import <path> --into {name}-copy")
+
+    rules = None
+    if "rules.json" in files:
+        try:
+            rules = json.loads(files["rules.json"]).get("rules")
+        except (ValueError, AttributeError) as exc:
+            return f"REFUSED — rules.json is not usable: {exc}"
+        if not isinstance(rules, list):
+            return "REFUSED — rules.json: expected an object with a 'rules' list"
+
+    rounds = None
+    if "rounds.json" in files:
+        try:
+            rounds = json.loads(files["rounds.json"])
+        except ValueError as exc:
+            return f"REFUSED — rounds.json is not readable as JSON: {exc}"
+        if not isinstance(rounds, dict) or not isinstance(rounds.get("rounds"), list):
+            return "REFUSED — rounds.json: expected an object with a 'rounds' list"
+
+    # Write, then validate against the written home: a rule's cwd is the crew's own directory,
+    # and it cannot be judged before the files that directory will hold are there.
+    home = crew_home(name)
+    home.mkdir(parents=True, exist_ok=True)
+    written = []
+    for entry, text in files.items():
+        if entry in {"bundle.json", "crew.json", "member.json"}:
+            continue
+        (home / entry).write_text(text, encoding="utf-8")
+        written.append(home / entry)
+
+    if rules is not None:
+        problems = check_rules_file_content(name, {"profiles": people, **record}, rules)
+        if problems:
+            for path in written:
+                path.unlink(missing_ok=True)
+            head = f"REFUSED — the bundle's rules are invalid ({len(problems)} problem(s)):"
+            return head + "\n" + "\n".join(f"  - {p}" for p in problems[:6])
+
+    crews[name] = {**crew_record(record)}
+    save(crews)
+
+    ghosts = [p for p in people if not home_of(p).is_dir()]
+    lines = [f"crew '{name}' imported · {len(people)} member(s), "
+             f"{len(boards)} board(s), {len(rules or [])} rule(s)"]
+    if ghosts:
+        lines.append(f"WARNING: no such profile on this machine: {', '.join(ghosts)} — a card "
+                     f"assigned to it never runs.")
+        lines.append(f"  create it: hermes profile create {ghosts[0]}")
+    lines.append(f"  its files are in {home}")
+    return "\n".join(lines)
+
+
+def import_member(name: str, files: dict[str, str], crews: dict[str, dict[str, Any]]) -> str:
+    """Take one crewmate into a crew that already exists here."""
+    if name not in crews:
+        known = ", ".join(sorted(crews)) or "(none yet)"
+        return (f"REFUSED — no crew called '{name}' on this machine.\n"
+                f"  crews here: {known}\n"
+                f"  import the whole crew first: /crew import <path> --into <crew>")
+    member = _member_document(files)
+    profile = str(member["profile"]).strip()
+    crew = crews[name]
+    people = crew.setdefault("profiles", [])
+    added = profile not in people
+    if added:
+        people.append(profile)
+    if member.get("worker") and profile not in (crew.setdefault("workers", []) or []):
+        crew["workers"] = sorted(set(crew.get("workers") or []) | {profile})
+    edges = crew.get("can_call") or {}
+    for caller, targets in (member.get("can_call") or {}).items():
+        merged = sorted(set(edges.get(caller) or []) | {str(t) for t in targets or []})
+        edges[caller] = [target for target in merged if target in people]
+    if edges:
+        crew["can_call"] = {k: v for k, v in edges.items() if v}
+    returned = member.get("return") or {}
+    if isinstance(returned, dict) and returned.get("to") == profile:
+        crew["return"] = returned
+
+    incoming = []
+    if "rules.json" in files:
+        try:
+            incoming = json.loads(files["rules.json"]).get("rules") or []
+        except (ValueError, AttributeError) as exc:
+            return f"REFUSED — rules.json is not usable: {exc}"
+        problems = check_rules_file_content(name, crew, incoming)
+        if problems:
+            head = f"REFUSED — the bundle's rules do not fit this crew ({len(problems)} problem(s)):"
+            return head + "\n" + "\n".join(f"  - {p}" for p in problems[:6])
+
+    path = crew_home(name) / "rules.json"
+    existing: list[dict[str, Any]] = []
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8")).get("rules") or []
+        except (OSError, ValueError) as exc:
+            return f"REFUSED — the crew's own rules are unreadable: {exc}"
+    known = {str(rule.get("id")) for rule in existing if isinstance(rule, dict)}
+    fresh = [rule for rule in incoming if str(rule.get("id")) not in known]
+    if fresh:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"rules": existing + fresh}, indent=2) + "\n", encoding="utf-8")
+
+    save(crews)
+    lines = [f"crew '{name}': crewmate '{profile}' "
+             + ("added" if added else "already a member, wiring updated")]
+    if fresh:
+        lines.append(f"  {len(fresh)} rule(s) imported: {', '.join(str(r.get('id')) for r in fresh)}")
+    if not home_of(profile).is_dir():
+        lines.append(f"WARNING: no such profile on this machine: {profile}")
+        lines.append(f"  create it: hermes profile create {profile}")
+    return "\n".join(lines)
+
+
+def ensure_clone(source: dict[str, str]) -> tuple[Path, str]:
+    """The local clone of the source, cloning it once when needed. (path, error)."""
+    url = str(source.get("url") or "").strip()
+    if not url:
+        return Path("."), ("no source declared\n"
+                           f"  declare one: /crew source <git-url>\n"
+                           f"  or export to a directory: /crew export <crew> --to <dir>")
+    directory = source_dir(source)
+    branch = str(source.get("branch") or DEFAULT_BRANCH).strip() or DEFAULT_BRANCH
+    if (directory / ".git").is_dir():
+        return directory, ""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    code, out = run_git(["clone", "--branch", branch, url, str(directory)], directory.parent)
+    if code != 0:
+        return directory, (f"could not clone {url}: {out}\n"
+                           f"  this machine needs a credential git can use (gh auth login, a "
+                           f"deploy key, or a credential helper) — the plugin holds no token")
+    return directory, ""
+
+
+def _cmd_source(parts: list[str]) -> str:
+    """`/crew source [<git-url> [--branch <name>] | off]` — where crews are exported to."""
+    if len(parts) == 1:
+        source = load_source()
+        if not source.get("url"):
+            return ("no source declared. Export and import work with directories until you set "
+                    "one.\n"
+                    f"  set it:  /crew source https://github.com/<org>/<repo> [--branch main]\n"
+                    f"  file:    {source_path()}\n"
+                    f"  why no token here: the plugin calls git, and git uses this machine's "
+                    f"credential helper")
+        directory = source_dir(source)
+        cloned = (directory / ".git").is_dir()
+        return (f"source: {source['url']} · branch {source.get('branch') or DEFAULT_BRANCH}\n"
+                f"  clone: {directory} ({'cloned' if cloned else 'cloned on first use'})\n"
+                f"  export: /crew export <crew> --push · import: /crew import --pull <crew>")
+    value = parts[1]
+    if value in {"off", "none", "-"}:
+        save_source({})
+        return ("source cleared. Export and import work with directories only.\n"
+                "  export: /crew export <crew> --to <dir>")
+    if not (value.startswith(("http://", "https://", "ssh://", "git@")) or value.endswith(".git")):
+        return wrong("source", f"'{value}' does not look like a git URL (https://…, ssh://…, git@…)")
+    branch = DEFAULT_BRANCH
+    if "--branch" in parts:
+        index = parts.index("--branch")
+        branch = parts[index + 1] if len(parts) > index + 1 else DEFAULT_BRANCH
+    save_source({"url": value, "branch": branch})
+    clone = source_dir({"url": value, "branch": branch})
+    return (f"source: {value} · branch {branch}\n"
+            f"  it is cloned on first use into {clone}\n"
+            f"  export: /crew export <crew> --push")
+
+
+def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
+    """`/crew export <crew> [<member>] [--to <dir> | --push]` — write a bundle."""
+    if len(parts) < 2:
+        return wrong("export", "which crew? /crew export <crew> [<member>] [--to <dir> | --push]")
+    name = parts[1]
+    if name not in crews:
+        return f"crew '{name}' does not exist\n  crews: /crew list"
+    member = ""
+    if len(parts) > 2 and not parts[2].startswith("--"):
+        member = parts[2]
+    push = "--push" in parts
+    target = ""
+    if "--to" in parts:
+        index = parts.index("--to")
+        target = parts[index + 1] if len(parts) > index + 1 else ""
+
+    try:
+        files = bundle_files(name, crews, member)
+    except ValueError as exc:
+        return f"REFUSED — {exc}"
+    slug = f"{name}-{member}" if member else name
+
+    if push:
+        source = load_source()
+        directory, error = ensure_clone(source)
+        if error:
+            return "REFUSED — " + error
+        write_bundle(files, directory / slug)
+        code, out = run_git(["add", "-A"], directory)
+        if code != 0:
+            return f"REFUSED — git add failed: {out}"
+        code, out = run_git(["commit", "-m", f"crew bundle: {slug}"], directory)
+        if code != 0 and "nothing to commit" not in out.lower():
+            return (f"REFUSED — git commit failed: {out}\n"
+                    f"  git needs an identity here:\n"
+                    f"  git -C {directory} config user.name \"...\" && "
+                    f"git -C {directory} config user.email \"...\"")
+        code, out = run_git(["push"], directory)
+        if code != 0:
+            return (f"REFUSED — git push failed: {out}\n"
+                    f"  the remote must accept this machine's credential — the plugin holds none")
+        return (f"crew '{slug}' exported to {directory / slug} and pushed\n"
+                f"  branch {source.get('branch') or DEFAULT_BRANCH} · {len(files)} file(s)")
+
+    if not target:
+        return wrong("export", "where? give --to <dir>, or declare a source with "
+                               "/crew source <url> and use --push")
+    destination = Path(target).expanduser() / slug
+    write_bundle(files, destination)
+    return (f"crew '{slug}' exported to {destination} · {len(files)} file(s)\n"
+            f"  import it anywhere with: /crew import {destination}")
+
+
+def _import_from(directory: Path, crews: dict[str, dict[str, Any]], into: str,
+                 force: bool) -> str:
+    try:
+        meta, files = read_bundle(directory)
+    except ValueError as exc:
+        return (f"REFUSED — {exc}\n"
+                f"  a bundle is a directory holding bundle.json (make one with "
+                f"/crew export <crew> --to <dir>)")
+    name = into or str(meta.get("crew") or "")
+    if not name:
+        return "REFUSED — the bundle does not name a crew; say where it goes: --into <crew>"
+    if meta.get("kind") == "crewmate":
+        return import_member(name, files, crews)
+    return import_crew(name, files, crews, force)
+
+
+def _cmd_import(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
+    """`/crew import <dir> [--into <crew>] [--force]` or `/crew import --pull <crew>`."""
+    if len(parts) < 2:
+        return wrong("import", "from where? /crew import <dir> [--into <crew>] [--force]  ·  "
+                               "/crew import --pull <crew>")
+    force = "--force" in parts
+    into = ""
+    if "--into" in parts:
+        index = parts.index("--into")
+        into = parts[index + 1] if len(parts) > index + 1 else ""
+
+    if parts[1] in {"--pull", "pull"}:
+        if len(parts) < 3:
+            return wrong("import", "which crew? /crew import --pull <crew>")
+        wanted = parts[2]
+        source = load_source()
+        directory, error = ensure_clone(source)
+        if error:
+            return "REFUSED — " + error
+        code, out = run_git(["pull", "--ff-only"], directory)
+        if code != 0:
+            return f"REFUSED — git pull failed: {out}"
+        target = directory / wanted
+        if not target.is_dir():
+            here = sorted(p.name for p in directory.iterdir()
+                          if (p / "bundle.json").is_file()) or ["(none)"]
+            return (f"'{wanted}' is not in the source\n"
+                    f"  bundles there: {', '.join(here)}")
+        return _import_from(target, crews, into, force)
+
+    return _import_from(Path(parts[1]).expanduser(), crews, into, force)
 
 
 def register(ctx) -> None:

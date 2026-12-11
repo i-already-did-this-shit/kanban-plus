@@ -64,6 +64,36 @@ most:
 /crew doctor                        # per-profile install and coverage
 ```
 
+## Moving a crew between machines
+
+A crew is exported as a bundle — a directory the plugin reads back, holding `bundle.json`, the
+crew's membership and wiring, its rules, its round table, and the scripts its rules call by name.
+Cards never travel: a bundle is configuration.
+
+```
+/crew source https://github.com/<org>/crews --branch main   # where bundles live (optional)
+/crew source                                                # what is declared
+/crew source off                                            # back to directories only
+
+/crew export payments --to ~/bundles                        # → ~/bundles/payments/
+/crew export payments reviewer --to ~/bundles               # one crewmate: its edges, its rules
+/crew export payments --push                                # into the declared repository
+
+/crew import ~/bundles/payments                             # create a crew that is not here
+/crew import ~/bundles/payments --force                     # replace a crew that is
+/crew import ~/bundles/payments-reviewer --into payments     # add a crewmate to a crew
+/crew import --pull payments                                # from the declared repository
+```
+
+The source file holds a repository and a branch, **never a token**: the plugin runs `git`, and
+git uses the credential helper this machine already has (`gh auth login`, a deploy key, a
+credential store). Nothing that can leak lives in the crew store.
+
+Import validates before it registers anything: a bundle in another format, a rule that cannot
+fire, a board that already belongs to another crew, or a crew that exists without `--force` is
+refused with the reason and the way out. The scripts a bundle carries are written, never run —
+they only execute when a card is evaluated, long after the import.
+
 ## The store
 
 `$HERMES_CREW_FILE`, else `<HERMES_REAL_HOME>/crews.json`, mode 0600:
