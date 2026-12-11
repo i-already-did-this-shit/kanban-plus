@@ -2345,8 +2345,9 @@ USAGE = (
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
     "  /crew update [apply]                is this checkout behind origin? `apply` pulls it\n"
     "  /crew source [<git-url> [--branch <name>] | off]\n"
+    "  /crew check                         is the clone behind the source?\n"
     "  /crew export <crew> [<member>] [--to <dir> | --push]\n"
-    "  /crew import <dir> [--into <crew>] [--force]  |  /crew import --pull <crew>\n"
+    "  /crew import <dir> [--into <crew>] [--force]  |  /crew import --pull [<crew>]\n"
     "  /crew rm <name>"
 )
 
@@ -2369,8 +2370,10 @@ VERB_USAGE = {
     "status": "/crew status <crew>                    ·  what is on its boards, by status and stage",
     "rm": "/crew rm <crew>",
     "source": "/crew source [<git-url> [--branch <name>] | off]",
+    "check": "/crew check        ·  is the clone behind the source?",
     "export": "/crew export <crew> [<member>] [--to <dir> | --push]",
-    "import": "/crew import <dir> [--into <crew>] [--force]  ·  /crew import --pull <crew>",
+    "import": "/crew import <dir> [--into <crew>] [--force]  ·  /crew import --pull [<crew>] "
+              "(no name: every bundle)",
     "help": "/crew help",
 }
 
@@ -2762,6 +2765,8 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
 
     if parts[0] == "source":
         return _cmd_source(parts)
+    if parts[0] in {"check", "fetch"}:
+        return check_source()
     if parts[0] == "export":
         return _cmd_export(crews, parts)
     if parts[0] == "import":
@@ -3121,8 +3126,8 @@ def import_crew(name: str, files: dict[str, str], crews: dict[str, dict[str, Any
     home.mkdir(parents=True, exist_ok=True)
     written = []
     for entry, text in files.items():
-        if entry in {"bundle.json", "crew.json", "member.json"}:
-            continue
+        if entry in {"crew.json", "member.json"}:
+            continue          # crew.json is the store's copy; member.json belongs to a crewmate
         (home / entry).write_text(text, encoding="utf-8")
         written.append(home / entry)
 
@@ -3249,6 +3254,84 @@ def suggest_crew(name: str, crews: dict[str, dict[str, Any]]) -> str:
     hint = f" — did you mean '{near[0]}'?" if near else ""
     return (f"crew '{name}' does not exist{hint}\n"
             f"  crews: /crew list  ·  create: /crew new {name}")
+
+
+def crew_differences(name: str, files: dict[str, str], crews: dict[str, dict[str, Any]]) -> list[str]:
+    """What differs between a bundle and the crew this machine holds, named one by one."""
+    problems: list[str] = []
+    try:
+        record = json.loads(files.get("crew.json") or "{}")
+    except ValueError:
+        return ["crew.json in the bundle is not readable"]
+    current = crew_record(crews.get(name) or {})
+    for field in CREW_FIELDS:
+        if record.get(field) != current.get(field):
+            problems.append(f"{field} differs")
+    for entry, text in files.items():
+        if entry in {"bundle.json", "crew.json", "member.json"}:
+            continue
+        path = crew_home(name) / entry
+        if not path.is_file():
+            problems.append(f"{entry} is missing here")
+        elif path.read_text(encoding="utf-8") != text:
+            problems.append(f"{entry} differs")
+    return problems
+
+
+def check_source() -> str:
+    """Does the source hold a newer version of the crews this machine runs?
+
+    Reads only: it pulls the clone (so the comparison is against what the source has now) and
+    compares each bundle with the crew here — membership, wiring, rules, rounds, scripts. A crew
+    with no bundle of the same name did not come from the source.
+    """
+    source = load_source()
+    if not source.get("url"):
+        return ("no source declared\n"
+                "  set it: /crew source <git-url> [--branch main]\n"
+                "  or export to a directory: /crew export <crew> --to <dir>")
+    directory, error = ensure_clone(source)
+    if error:
+        return "REFUSED — " + error
+    token = token_for(source)
+    branch = str(source.get("branch") or DEFAULT_BRANCH)
+    code, out = run_git(["pull", "--ff-only", authenticated(str(source.get("url")), token), branch],
+                        directory)
+    if code != 0 and "up to date" not in out.lower():
+        return git_error("pull", out, token)
+
+    crews = load()
+    bundles = sorted(path for path in directory.iterdir()
+                     if path.is_dir() and (path / "bundle.json").is_file())
+    rows: list[tuple[str, str, str]] = []
+    for path in bundles:
+        try:
+            meta, files = read_bundle(path)
+        except ValueError as exc:
+            rows.append((path.name, "broken bundle", str(exc)))
+            continue
+        name = str(meta.get("crew") or path.name)
+        if meta.get("kind") == "crewmate":
+            continue
+        if name not in crews:
+            rows.append((name, "not imported here", f"/crew import --pull {name}"))
+            continue
+        problems = crew_differences(name, files, crews)
+        rows.append((name, "in sync" if not problems else f"differs: {', '.join(problems)}", ""))
+    for name in sorted(set(crews) - {row[0] for row in rows}):
+        rows.append((name, "not in the source", ""))
+
+    if not rows:
+        return f"nothing to compare: {directory} holds no bundle"
+    width = max(len(name) for name, _, _ in rows)
+    lines = [f"source: {source['url']} · origin/{branch}"]
+    for name, state, hint in rows:
+        lines.append(f"  {name:{width}s}  {state}" + (f"   → {hint}" if hint else ""))
+    pending = [name for name, state, _ in rows if state != "in sync"]
+    lines.append("")
+    lines.append(f"{len(rows)} crew(s) · " + ("everything in sync with the source"
+                 if not pending else f"{len(pending)} need attention: {', '.join(pending)}"))
+    return "\n".join(lines)
 
 
 def _cmd_source(parts: list[str]) -> str:
@@ -3379,6 +3462,34 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             f"  import it anywhere with: /crew import {destination}")
 
 
+def import_all_from_source(crews: dict[str, dict[str, Any]]) -> str:
+    """Pull the source once, then import every crew bundle it holds."""
+    source = load_source()
+    directory, error = ensure_clone(source)
+    if error:
+        return "REFUSED — " + error
+    token = token_for(source)
+    branch = str(source.get("branch") or DEFAULT_BRANCH)
+    code, out = run_git(["pull", "--ff-only", authenticated(str(source.get("url")), token), branch],
+                        directory)
+    if code != 0 and "up to date" not in out.lower():
+        return git_error("pull", out, token)
+    bundles = sorted(path for path in directory.iterdir()
+                     if path.is_dir() and (path / "bundle.json").is_file())
+    if not bundles:
+        return f"the source holds no bundle: {directory}"
+    lines, failed = [], 0
+    for path in bundles:
+        said = _import_from(path, crews, "", True)   # --force: the source is the truth
+        lines.append(said.splitlines()[0])
+        if said.startswith("REFUSED"):
+            failed += 1
+    head = f"{len(bundles)} bundle(s) from the source"
+    if failed:
+        head += f" · {failed} refused"
+    return "\n".join([head, *[f"  {line}" for line in lines]])
+
+
 def _import_from(directory: Path, crews: dict[str, dict[str, Any]], into: str,
                  force: bool) -> str:
     try:
@@ -3406,8 +3517,8 @@ def _cmd_import(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         return wrong("import", problem + " — e.g. --into payments")
 
     if parts[1] in {"--pull", "pull"}:
-        if len(parts) < 3:
-            return wrong("import", "which crew? /crew import --pull <crew>")
+        if len(parts) < 3 or parts[2].startswith("--"):
+            return import_all_from_source(crews)
         wanted = parts[2]
         source = load_source()
         directory, error = ensure_clone(source)

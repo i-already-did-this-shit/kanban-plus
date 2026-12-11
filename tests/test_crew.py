@@ -1953,5 +1953,54 @@ class RulesTest(unittest.TestCase):
         self.assertNotIn("github_pat_11ABCDEFG", said)
 
 
+
+    def test_check_compares_each_crew_with_its_bundle(self):
+        name = self._packed_crew()
+        remote = Path(self.tmp.name) / "remote.git"
+        seed = Path(self.tmp.name) / "seed"
+        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+        subprocess.run(["git", "clone", "-q", str(remote), str(seed)], check=True)
+        for key, value in (("user.name", "t"), ("user.email", "t@localhost")):
+            subprocess.run(["git", "-C", str(seed), "config", key, value], check=True)
+        (seed / "README.md").write_text("crews\n")
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-qm", "start"], check=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:main"], check=True)
+
+        crew.handle_command(f"source file://{remote} --branch main")
+        with mock.patch.dict(os.environ, {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@localhost",
+                                          "GIT_COMMITTER_NAME": "t",
+                                          "GIT_COMMITTER_EMAIL": "t@localhost"}):
+            self.assertIn("pushed", crew.handle_command(f"export {name} --push"))
+
+        # the crew here still matches its bundle
+        said = crew.handle_command("check")
+        self.assertIn("in sync", said, said)
+
+        # a local change the source does not have
+        store = crew.load()
+        store[name]["profiles"] = ["worker"]
+        crew.save(store)
+        said = crew.handle_command("check")
+        self.assertIn("differs: profiles differs", said, said)
+
+        # a crew here with no bundle, and a bundle with no crew here
+        crew.save({**crew.load(), "local-only": {"profiles": ["x"], "boards": []}})
+        target = seed / "from-source"
+        target.mkdir()
+        (target / "bundle.json").write_text(json.dumps(
+            {"format": crew.BUNDLE_FORMAT, "version": crew.BUNDLE_VERSION,
+             "kind": "crew", "crew": "from-source"}))
+        (target / "crew.json").write_text(json.dumps({"profiles": ["x"], "boards": []}))
+        # the plugin pushed a bundle meanwhile: the seed has to catch up before adding to main
+        subprocess.run(["git", "-C", str(seed), "pull", "-q", "--ff-only", "origin", "main"], check=True)
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-qm", "second"], check=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:main"], check=True)
+        said = crew.handle_command("check")
+        self.assertIn("not in the source", said, said)
+        self.assertIn("not imported here", said, said)
+
+
 if __name__ == "__main__":
     unittest.main()
