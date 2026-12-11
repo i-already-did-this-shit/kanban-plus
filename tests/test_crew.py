@@ -1077,6 +1077,23 @@ class RulesTest(unittest.TestCase):
         self.assertIn("not in this checkout", text)
         self.assertIn("loaded", text)
 
+    def test_a_dirty_worktree_is_named_and_a_clean_one_is_not(self):
+        """A profile pointing at a checkout runs whatever is in it, committed or not."""
+        import subprocess as sp
+        base = Path(self.tmp.name) / "repo"
+        base.mkdir()
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        sp.run(["git", "init", "-q", str(base)], capture_output=True, env=env)
+        (base / "a.txt").write_text("1")
+        sp.run(["git", "add", "a.txt"], cwd=str(base), capture_output=True, env=env)
+        sp.run(["git", "commit", "-qm", "x"], cwd=str(base), capture_output=True, env=env)
+        self.assertEqual(crew.worktree_state(base), "")
+        (base / "a.txt").write_text("2")
+        line = crew.worktree_state(base)
+        self.assertIn("uncommitted", line)
+        self.assertIn("a.txt", line)
+
     def test_revision_note_flags_a_process_older_than_the_checkout(self):
         """A plugin update moves files; a live gateway keeps the module it imported."""
         self.assertEqual(crew.revision_note("abc1234", "abc1234"), "revision: abc1234")

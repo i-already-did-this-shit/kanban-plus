@@ -428,6 +428,9 @@ def doctor() -> str:
     except OSError:
         lines.append(f"store:    {store} missing or unreadable (no crews can be enforced)")
 
+    state_line = worktree_state(plugin_dir())
+    if state_line:
+        lines.append(state_line)
     code, disk = _git(["rev-parse", "--short", "HEAD"], plugin_dir())
     lines.append(revision_note(PLUGIN_REV, disk if code == 0 else "")
                  + ("" if code == 0
@@ -2012,6 +2015,24 @@ def update_notice() -> str:
                                           else f"{age // 86400}d ago")
     return (f"⚠ kanban-plus is {behind} commit(s) behind origin (checked {when}) — "
             f"/crew update apply")
+
+
+def worktree_state(directory: Path) -> str:
+    """One line when the running code is an uncommitted working tree.
+
+    A profile that points at a checkout runs whatever is in the directory — including an edit
+    made five minutes ago. That is fine while someone is working on it and wrong the moment it
+    is called production, so the diagnostic says which one it is.
+    """
+    if _git(["rev-parse", "--git-dir"], directory)[0] != 0:
+        return ""
+    _, dirty = _git(["status", "--porcelain"], directory)
+    lines = [line for line in str(dirty).splitlines() if line.strip()]
+    if not lines:
+        return ""
+    files = ", ".join(line[2:].strip() for line in lines[:5])
+    return (f"state:    {len(lines)} uncommitted change(s) — this machine runs a working tree, "
+            f"not a revision: {files}")
 
 
 def revision_note(running: str, on_disk: str) -> str:
