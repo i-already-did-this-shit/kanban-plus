@@ -3205,6 +3205,24 @@ def ensure_clone(source: dict[str, str]) -> tuple[Path, str]:
     return directory, ""
 
 
+def flag_value(parts: list[str], flag: str) -> tuple[str, str]:
+    """(value, problem). A flag with nothing after it is said out loud, never guessed."""
+    if flag not in parts:
+        return "", ""
+    index = parts.index(flag)
+    if index + 1 >= len(parts) or parts[index + 1].startswith("--"):
+        return "", f"{flag} needs a value right after it"
+    return parts[index + 1], ""
+
+
+def suggest_crew(name: str, crews: dict[str, dict[str, Any]]) -> str:
+    """A crew that is not here: the closest name, the list, and how to create it."""
+    near = difflib.get_close_matches(name, list(crews), n=1)
+    hint = f" — did you mean '{near[0]}'?" if near else ""
+    return (f"crew '{name}' does not exist{hint}\n"
+            f"  crews: /crew list  ·  create: /crew new {name}")
+
+
 def _cmd_source(parts: list[str]) -> str:
     """`/crew source [<git-url> [--branch <name>] | off]` — where crews are exported to."""
     if len(parts) == 1:
@@ -3212,10 +3230,12 @@ def _cmd_source(parts: list[str]) -> str:
         if not source.get("url"):
             return ("no source declared. Export and import work with directories until you set "
                     "one.\n"
-                    f"  set it:  /crew source https://github.com/<org>/<repo> [--branch main]\n"
+                    f"  set it:  /crew source https://github.com/<owner>/<repo> [--branch main]\n"
+                    f"  <owner> is whoever owns the repository: your user or an organization —\n"
+                    f"  any https, ssh:// or git@ URL works\n"
                     f"  file:    {source_path()}\n"
-                    f"  why no token here: the plugin calls git, and git uses this machine's "
-                    f"credential helper")
+                    f"  auth:    none declared — git uses this machine's credential, or name a "
+                    f"token with --token-env <NAME>")
         directory = source_dir(source)
         cloned = (directory / ".git").is_dir()
         variable = str(source.get("token_env") or "").strip()
@@ -3238,16 +3258,17 @@ def _cmd_source(parts: list[str]) -> str:
                 "  export: /crew export <crew> --to <dir>")
     if not (value.startswith(("http://", "https://", "ssh://", "git@")) or value.endswith(".git")):
         return wrong("source", f"'{value}' does not look like a git URL (https://…, ssh://…, git@…)")
-    branch = DEFAULT_BRANCH
-    if "--branch" in parts:
-        index = parts.index("--branch")
-        branch = parts[index + 1] if len(parts) > index + 1 else DEFAULT_BRANCH
+    branch, problem = flag_value(parts, "--branch")
+    if problem:
+        return wrong("source", problem + " — e.g. --branch main")
+    branch = branch or DEFAULT_BRANCH
     data: dict[str, str] = {"url": value, "branch": branch}
     for flag, field in (("--token-env", "token_env"), ("--token", "token")):
-        if flag in parts:
-            index = parts.index(flag)
-            if len(parts) > index + 1:
-                data[field] = parts[index + 1]
+        value_or_empty, problem = flag_value(parts, flag)
+        if problem:
+            return wrong("source", problem + f" — e.g. {flag} <{'NAME' if field == 'token_env' else 'TOKEN'}>")
+        if value_or_empty:
+            data[field] = value_or_empty
     save_source(data)
     clone = source_dir(data)
     lines = [f"source: {value} · branch {branch}", f"  it is cloned on first use into {clone}"]
@@ -3269,15 +3290,14 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         return wrong("export", "which crew? /crew export <crew> [<member>] [--to <dir> | --push]")
     name = parts[1]
     if name not in crews:
-        return f"crew '{name}' does not exist\n  crews: /crew list"
+        return suggest_crew(name, crews)
     member = ""
     if len(parts) > 2 and not parts[2].startswith("--"):
         member = parts[2]
     push = "--push" in parts
-    target = ""
-    if "--to" in parts:
-        index = parts.index("--to")
-        target = parts[index + 1] if len(parts) > index + 1 else ""
+    target, problem = flag_value(parts, "--to")
+    if problem:
+        return wrong("export", problem + " — e.g. --to ~/bundles")
 
     try:
         files = bundle_files(name, crews, member)
@@ -3340,10 +3360,9 @@ def _cmd_import(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         return wrong("import", "from where? /crew import <dir> [--into <crew>] [--force]  ·  "
                                "/crew import --pull <crew>")
     force = "--force" in parts
-    into = ""
-    if "--into" in parts:
-        index = parts.index("--into")
-        into = parts[index + 1] if len(parts) > index + 1 else ""
+    into, problem = flag_value(parts, "--into")
+    if problem:
+        return wrong("import", problem + " — e.g. --into payments")
 
     if parts[1] in {"--pull", "pull"}:
         if len(parts) < 3:

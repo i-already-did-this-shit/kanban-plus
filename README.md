@@ -71,7 +71,7 @@ crew's membership and wiring, its rules, its round table, and the scripts its ru
 Cards never travel: a bundle is configuration.
 
 ```
-/crew source https://github.com/<org>/crews --branch main   # where bundles live (optional)
+/crew source https://github.com/<owner>/crews --branch main   # where bundles live (optional)
 /crew source                                                # what is declared
 /crew source off                                            # back to directories only
 

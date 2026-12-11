@@ -1858,5 +1858,32 @@ class RulesTest(unittest.TestCase):
         self.assertNotIn("sekrit", config)
 
 
+
+    # --- getting the command wrong says what to type instead
+
+    def test_a_mistyped_crew_is_answered_with_the_closest_name(self):
+        self._packed_crew()
+        said = crew.handle_command("export payment")
+        self.assertIn("did you mean 'payments'?", said)
+
+    def test_a_flag_without_a_value_is_named_not_guessed(self):
+        self._packed_crew()
+        for command, expected in (
+            ("export payments --to", "--to needs a value"),
+            ("export payments --to --push", "--to needs a value"),
+            ("import x --into", "--into needs a value"),
+            ("source https://github.com/o/r --branch", "--branch needs a value"),
+            ("source https://github.com/o/r --token-env", "--token-env needs a value"),
+        ):
+            said = crew.handle_command(command)
+            self.assertIn(expected, said, command)
+            self.assertIn("usage:", said, command)
+
+    def test_an_unknown_verb_suggests_the_real_one(self):
+        for wrong, real in (("expot", "export"), ("inport", "import"), ("sourc", "source")):
+            said = crew.handle_command(f"{wrong} x")
+            self.assertIn(f"did you mean '{real}'?", said)
+
+
 if __name__ == "__main__":
     unittest.main()
