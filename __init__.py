@@ -3214,6 +3214,19 @@ def import_member(name: str, files: dict[str, str], crews: dict[str, dict[str, A
     return "\n".join(lines)
 
 
+def fetch_branch(directory: Path, url: str, branch: str, token: str) -> tuple[int, str]:
+    """Fetch one branch with this source's credential, and move origin/<branch> with it.
+
+    `git fetch origin` reads the remote's clean URL, and this plugin disables the credential
+    helper — so a fetch by remote name carries no credential. The URL carries it, and the
+    tracking ref is moved explicitly, because fetching a URL does not move it.
+    """
+    code, out = run_git(["fetch", authenticated(url, token), branch], directory)
+    if code == 0:
+        run_git(["update-ref", f"refs/remotes/origin/{branch}", "FETCH_HEAD"], directory)
+    return code, out
+
+
 def ensure_clone(source: dict[str, str]) -> tuple[Path, str]:
     """The local clone of the source, cloning it once when needed. (path, error)."""
     url = str(source.get("url") or "").strip()
@@ -3449,7 +3462,7 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
             return git_error("push", out, token)
         # The push went by URL, so the clone's own tracking ref did not move with it: fetch, or
         # the next `git status` claims the work is still local.
-        run_git(["fetch", "origin"], directory)
+        fetch_branch(directory, str(source.get("url")), branch, token)
         return (f"crew '{slug}' exported to {directory / slug} and pushed\n"
                 f"  branch {source.get('branch') or DEFAULT_BRANCH} · {len(files)} file(s)")
 
