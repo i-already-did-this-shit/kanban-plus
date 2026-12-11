@@ -2859,11 +2859,54 @@ def source_dir(source: dict[str, str]) -> Path:
     return Path(declared).expanduser() if declared else data_home() / "kanban" / "crews-repo"
 
 
+def token_for(source: dict[str, str]) -> str:
+    """The token this source runs with: the named environment variable first, then the store.
+
+    Whoever uses the plugin says which token it is. Naming an environment variable is the
+    shape that keeps it out of files; storing one is allowed because some machines have no
+    environment to put it in, and the file is 0600.
+    """
+    variable = str(source.get("token_env") or "").strip()
+    if variable:
+        value = os.environ.get(variable, "").strip()
+        if value:
+            return value
+    return str(source.get("token") or "").strip()
+
+
+def authenticated(url: str, token: str) -> str:
+    """The same URL carrying credentials, for one command only. Nothing is written to disk."""
+    if not token or not url.startswith(("http://", "https://")):
+        return url
+    scheme, _, rest = url.partition("://")
+    if "@" in rest.split("/", 1)[0]:
+        return url
+    return f"{scheme}://x-access-token:{token}@{rest}"
+
+
+def redact(text: str, token: str) -> str:
+    """Nothing this plugin prints may carry the token back out."""
+    return text.replace(token, "***") if token else text
+
+
+def git_error(action: str, output: str, token: str) -> str:
+    """What failed, which permission that action needs, and what git said."""
+    needs = ("read access (Contents: read) to clone or pull a crew"
+             if action in {"clone", "pull"}
+             else "write access (Contents: write) to push a crew")
+    said = redact(output.strip(), token).splitlines()
+    detail = f"\n  git said: {said[0]}" if said else ""
+    hint = ("\n  the token in use may be read-only, expired, or not scoped to this repository: "
+            "an import needs read, an export needs write")
+    return f"REFUSED — git {action} failed. It needs {needs}.{detail}{hint}"
+
+
 def run_git(args: list[str], cwd: Path, timeout: int = GIT_TIMEOUT) -> tuple[int, str]:
     """Run git and hand back what it said. The plugin never holds a credential itself."""
     try:
-        done = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
-                              timeout=timeout)
+        done = subprocess.run(["git", "-c", "credential.helper=", *args], cwd=str(cwd),
+                              capture_output=True, text=True, timeout=timeout,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, str(exc)
     text = (getattr(done, "stdout", "") or getattr(done, "stderr", "") or "").strip()
@@ -3154,11 +3197,11 @@ def ensure_clone(source: dict[str, str]) -> tuple[Path, str]:
     if (directory / ".git").is_dir():
         return directory, ""
     directory.parent.mkdir(parents=True, exist_ok=True)
-    code, out = run_git(["clone", "--branch", branch, url, str(directory)], directory.parent)
+    token = token_for(source)
+    code, out = run_git(["clone", "--branch", branch, authenticated(url, token), str(directory)],
+                        directory.parent)
     if code != 0:
-        return directory, (f"could not clone {url}: {out}\n"
-                           f"  this machine needs a credential git can use (gh auth login, a "
-                           f"deploy key, or a credential helper) — the plugin holds no token")
+        return directory, git_error("clone", out, token)
     return directory, ""
 
 
@@ -3175,9 +3218,19 @@ def _cmd_source(parts: list[str]) -> str:
                     f"credential helper")
         directory = source_dir(source)
         cloned = (directory / ".git").is_dir()
+        variable = str(source.get("token_env") or "").strip()
+        if variable:
+            auth = (f"token from ${variable} "
+                    + ("(set)" if os.environ.get(variable) else "(NOT set on this machine)"))
+        elif source.get("token"):
+            auth = f"token stored in {source_path()} (0600)"
+        else:
+            auth = "no token declared — git uses this machine's credential"
         return (f"source: {source['url']} · branch {source.get('branch') or DEFAULT_BRANCH}\n"
+                f"  auth:  {auth}\n"
                 f"  clone: {directory} ({'cloned' if cloned else 'cloned on first use'})\n"
-                f"  export: /crew export <crew> --push · import: /crew import --pull <crew>")
+                f"  export: /crew export <crew> --push  (needs write) · "
+                f"import: /crew import --pull <crew>  (needs read)")
     value = parts[1]
     if value in {"off", "none", "-"}:
         save_source({})
@@ -3189,11 +3242,25 @@ def _cmd_source(parts: list[str]) -> str:
     if "--branch" in parts:
         index = parts.index("--branch")
         branch = parts[index + 1] if len(parts) > index + 1 else DEFAULT_BRANCH
-    save_source({"url": value, "branch": branch})
-    clone = source_dir({"url": value, "branch": branch})
-    return (f"source: {value} · branch {branch}\n"
-            f"  it is cloned on first use into {clone}\n"
-            f"  export: /crew export <crew> --push")
+    data: dict[str, str] = {"url": value, "branch": branch}
+    for flag, field in (("--token-env", "token_env"), ("--token", "token")):
+        if flag in parts:
+            index = parts.index(flag)
+            if len(parts) > index + 1:
+                data[field] = parts[index + 1]
+    save_source(data)
+    clone = source_dir(data)
+    lines = [f"source: {value} · branch {branch}", f"  it is cloned on first use into {clone}"]
+    if data.get("token_env"):
+        set_now = "set" if os.environ.get(data["token_env"]) else "NOT set on this machine"
+        lines.append(f"  auth: token from ${data['token_env']} ({set_now})")
+    elif data.get("token"):
+        lines.append(f"  auth: token stored in {source_path()} (0600) — prefer --token-env, "
+                     f"which keeps it out of files")
+    else:
+        lines.append("  auth: none declared — git will use this machine's credential")
+    lines.append("  export needs write · import needs read")
+    return "\n".join(lines)
 
 
 def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
@@ -3233,10 +3300,12 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                     f"  git needs an identity here:\n"
                     f"  git -C {directory} config user.name \"...\" && "
                     f"git -C {directory} config user.email \"...\"")
-        code, out = run_git(["push"], directory)
+        token = token_for(source)
+        branch = str(source.get("branch") or DEFAULT_BRANCH)
+        code, out = run_git(["push", authenticated(str(source.get("url")), token), f"HEAD:{branch}"],
+                            directory)
         if code != 0:
-            return (f"REFUSED — git push failed: {out}\n"
-                    f"  the remote must accept this machine's credential — the plugin holds none")
+            return git_error("push", out, token)
         return (f"crew '{slug}' exported to {directory / slug} and pushed\n"
                 f"  branch {source.get('branch') or DEFAULT_BRANCH} · {len(files)} file(s)")
 
@@ -3284,9 +3353,12 @@ def _cmd_import(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         directory, error = ensure_clone(source)
         if error:
             return "REFUSED — " + error
-        code, out = run_git(["pull", "--ff-only"], directory)
+        token = token_for(source)
+        branch = str(source.get("branch") or DEFAULT_BRANCH)
+        code, out = run_git(["pull", "--ff-only", authenticated(str(source.get("url")), token),
+                             branch], directory)
         if code != 0:
-            return f"REFUSED — git pull failed: {out}"
+            return git_error("pull", out, token)
         target = directory / wanted
         if not target.is_dir():
             here = sorted(p.name for p in directory.iterdir()

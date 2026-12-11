@@ -1790,5 +1790,73 @@ class RulesTest(unittest.TestCase):
         self.assertIn("import it anywhere", said)
 
 
+
+    # --- the token is the caller's, and it is used per action
+
+    def test_a_token_rides_only_the_command_that_needs_it(self):
+        url = "https://github.com/org/crews.git"
+        self.assertEqual(crew.authenticated(url, "abc123"),
+                         "https://x-access-token:abc123@github.com/org/crews.git")
+        self.assertEqual(crew.authenticated(url, ""), url)
+        self.assertEqual(crew.authenticated("file:///tmp/x.git", "abc123"), "file:///tmp/x.git")
+
+    def test_what_the_plugin_prints_never_carries_the_token(self):
+        said = crew.redact("fatal: https://x-access-token:abc123@github.com/x", "abc123")
+        self.assertNotIn("abc123", said)
+        self.assertIn("***", said)
+
+    def test_a_failed_push_names_the_permission_that_action_needs(self):
+        said = crew.git_error("push", "remote: Permission denied", "")
+        self.assertIn("write access", said)
+        self.assertIn("Permission denied", said)
+        said = crew.git_error("pull", "remote: Repository not found", "")
+        self.assertIn("read access", said)
+
+    def test_the_source_takes_a_named_token_and_shows_whether_it_is_set(self):
+        said = crew.handle_command("source https://github.com/org/crews --token-env CREWS_TOKEN")
+        self.assertIn("CREWS_TOKEN", said)
+        self.assertIn("NOT set", said)
+        with mock.patch.dict(os.environ, {"CREWS_TOKEN": "secret-value"}):
+            said = crew.handle_command("source")
+            self.assertIn("(set)", said)
+            self.assertNotIn("secret-value", said)
+            self.assertEqual(crew.token_for(crew.load_source()), "secret-value")
+
+    def test_the_source_can_store_a_token_without_printing_it(self):
+        crew.handle_command("source https://github.com/org/crews --token tok-xyz")
+        said = crew.handle_command("source")
+        self.assertNotIn("tok-xyz", said)
+        self.assertIn("0600", said)
+        self.assertEqual(crew.token_for(crew.load_source()), "tok-xyz")
+
+    def test_a_named_token_wins_over_a_stored_one(self):
+        crew.handle_command("source https://github.com/org/crews --token stored --token-env T")
+        with mock.patch.dict(os.environ, {"T": "fromenv"}):
+            self.assertEqual(crew.token_for(crew.load_source()), "fromenv")
+        self.assertEqual(crew.token_for(crew.load_source()), "stored")
+
+    def test_the_token_never_lands_in_the_clone_remote(self):
+        name = self._packed_crew()
+        remote = Path(self.tmp.name) / "remote.git"
+        seed = Path(self.tmp.name) / "seed"
+        subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+        subprocess.run(["git", "clone", "-q", str(remote), str(seed)], check=True)
+        for key, value in (("user.name", "t"), ("user.email", "t@localhost")):
+            subprocess.run(["git", "-C", str(seed), "config", key, value], check=True)
+        (seed / "README.md").write_text("x\n")
+        subprocess.run(["git", "-C", str(seed), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(seed), "commit", "-qm", "start"], check=True)
+        subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:main"], check=True)
+        crew.handle_command(f"source file://{remote} --branch main --token sekrit")
+        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@localhost",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@localhost"}
+        with mock.patch.dict(os.environ, identity):
+            said = crew.handle_command(f"export {name} --push")
+        self.assertIn("pushed", said, said)
+        clone = crew.source_dir(crew.load_source())
+        config = (clone / ".git" / "config").read_text()
+        self.assertNotIn("sekrit", config)
+
+
 if __name__ == "__main__":
     unittest.main()

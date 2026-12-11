@@ -85,9 +85,19 @@ Cards never travel: a bundle is configuration.
 /crew import --pull payments                                # from the declared repository
 ```
 
-The source file holds a repository and a branch, **never a token**: the plugin runs `git`, and
-git uses the credential helper this machine already has (`gh auth login`, a deploy key, a
-credential store). Nothing that can leak lives in the crew store.
+The source holds a repository, a branch, and whichever token you hand it — named through an
+environment variable (`--token-env CREWS_TOKEN`, the shape that keeps it out of files) or stored
+in the source file, mode 0600 (`--token …`). The token is yours to choose, and it needs the
+permission of the action being taken:
+
+| action | permission on that repository |
+|---|---|
+| `/crew import --pull` | Contents: **read** |
+| `/crew export --push` | Contents: **write** |
+
+The token rides only the git command that needs it (as credentials in an ephemeral URL); it is
+never written into the clone's remote, never printed back — messages redact it — and when GitHub
+refuses, the refusal names what that action required and quotes what git said.
 
 Import validates before it registers anything: a bundle in another format, a rule that cannot
 fire, a board that already belongs to another crew, or a crew that exists without `--force` is
