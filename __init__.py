@@ -2827,6 +2827,11 @@ CREW_FIELDS = ("profiles", "boards", "can_call", "return", "workers")
 DEFAULT_BRANCH = "main"
 GIT_TIMEOUT = 120
 
+# Fine-grained tokens start with github_pat_, not ghp_ — that prefix is the one a user is most
+# likely to be handed today, and leaving it out makes any credential scan blind where it matters.
+SECRET = re.compile(r"(github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{16,}"
+                    r"|gh[pousr]_[A-Za-z0-9]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)")
+
 
 def source_path() -> Path:
     """Where the cloud source is declared: ``<data home>/kanban/crews-source.json``.
@@ -3329,6 +3334,13 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         files = bundle_files(name, crews, member)
     except ValueError as exc:
         return f"REFUSED — {exc}"
+    # A crew's rules can carry a command line, and a command line can carry a token. The bundle
+    # is configuration that will be pushed to a repository — scan it the way memories are scanned.
+    for entry, text in files.items():
+        if SECRET.search(text):
+            return (f"REFUSED — the bundle would publish a credential in {entry}\n"
+                    f"  remove it from the crew's file first\n"
+                    f"  look in {crew_home(name)}")
     slug = f"{name}-{member}" if member else name
 
     if push:

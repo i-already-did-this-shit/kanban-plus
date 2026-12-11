@@ -1941,5 +1941,17 @@ class RulesTest(unittest.TestCase):
                             and "sekrit" not in c[-1] for c in calls), calls)
 
 
+
+    def test_a_fine_grained_token_in_the_crews_files_is_refused(self):
+        name = self._packed_crew()
+        rules = json.loads((crew.crew_home(name) / "rules.json").read_text())
+        rules["rules"][0]["fix"] = "run with github_pat_11ABCDEFG0abcdefghij_KLMNOPQRSTUV"
+        (crew.crew_home(name) / "rules.json").write_text(json.dumps(rules))
+        said = crew.handle_command(f"export {name} --to {self.tmp.name}/out")
+        self.assertIn("REFUSED", said)
+        self.assertIn("credential", said)
+        self.assertNotIn("github_pat_11ABCDEFG", said)
+
+
 if __name__ == "__main__":
     unittest.main()
