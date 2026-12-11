@@ -2002,5 +2002,69 @@ class RulesTest(unittest.TestCase):
         self.assertIn("not imported here", said, said)
 
 
+
+    # --- a card that lands in blocked: was it us, or outside the crew?
+
+    def _crew_with_a_rule(self):
+        crew.save({"pay": {"profiles": ["exec", "lead"], "boards": ["default"]}})
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": [
+            {"id": "kind-required", "assert": [{"body": "contains", "text": "kind="}],
+             "because": "a card says what it is", "fix": "add kind="},
+        ]}))
+
+    def _updated(self, **row):
+        calls = []
+        real = crew._run_kanban
+        crew._run_kanban = lambda argv, what: calls.append(list(argv))
+        try:
+            self._board_db(status="blocked", **row)
+            crew.on_task_updated(task_id="t_1", board="default", changed_fields=["status"])
+        finally:
+            crew._run_kanban = real
+        return calls
+
+    def test_a_blocked_card_a_rule_refuses_names_the_rule(self):
+        self._crew_with_a_rule()
+        calls = self._updated(body="no header here")
+        self.assertTrue(calls, "the thread should carry the reason")
+        comment = calls[0][-1]
+        self.assertIn("refused by rules: kind-required", comment)
+        self.assertIn("add kind=", comment)
+
+    def test_a_blocked_card_no_rule_refuses_says_it_came_from_outside(self):
+        self._crew_with_a_rule()
+        calls = self._updated(body="kind=fix · round=execute")
+        self.assertTrue(calls, calls)
+        comment = calls[0][-1]
+        self.assertIn("held outside the crew's rules", comment)
+        self.assertIn("no rule of 'pay' refuses this card now", comment)
+        self.assertNotIn("refused by rules", comment)
+
+    def test_the_boundary_note_is_written_once(self):
+        self._crew_with_a_rule()
+        self._board_db(status="blocked", body="no header here")
+        db = self.root / "kanban.db"
+        con = sqlite3.connect(db)
+        con.execute("create table task_comments (id integer primary key, task_id text, body text)")
+        con.commit()
+        con.close()
+        calls = []
+        real = crew._run_kanban
+        crew._run_kanban = lambda argv, what: calls.append(list(argv))
+        try:
+            crew.on_task_updated(task_id="t_1", board="default", changed_fields=["status"])
+            con = sqlite3.connect(db)
+            con.execute("insert into task_comments (task_id, body) values (?, ?)",
+                        ("t_1", "refused by rules: kind-required"))
+            con.commit()
+            con.close()
+            crew.on_task_updated(task_id="t_1", board="default", changed_fields=["status"])
+        finally:
+            crew._run_kanban = real
+        self.assertEqual(len(calls), 1, calls)
+
+
 if __name__ == "__main__":
     unittest.main()

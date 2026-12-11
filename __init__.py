@@ -1477,6 +1477,53 @@ def on_worker_exited(task_id: str = "", board: str = "", exit_code: Any = None,
                    f"block of {task_id} after exit {exit_code}", kind=kind)
 
 
+def comments_for(board: str, task_id: str, limit: int = 8) -> list[str]:
+    """The last comments on one card, read-only — used to say a thing once."""
+    db = board_db(board)
+    if not db.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+        try:
+            rows = con.execute(
+                "select body from task_comments where task_id = ? order by id desc limit ?",
+                (task_id, int(limit))).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    return [str(row[0] or "") for row in rows]
+
+
+def explain_block(crew_name: str, crew: dict[str, Any], board: str, task_id: str,
+                  row: dict[str, Any]) -> None:
+    """A card landed in blocked: say whether a crew rule still refuses it, or that none does.
+
+    The plugin cannot know what blocked a card and must not pretend to. It can ask the only
+    question it owns — do this crew's rules refuse the card as it stands? — and say the answer.
+    When a rule refuses, the thread carries the crew's own reason and fix. When none does, the
+    thread says the state came from outside the crew, which stops the reader from hunting a rule
+    that never fired. No vocabulary of projects, ports or rounds: the sentence is the same for
+    every crew, and it is true by construction, because it was just measured.
+    """
+    card = card_view(row=row, board=board)
+    failures = card_failures(crew_name, crew, card, board, seam="claim")
+    if failures:
+        ids = ", ".join(str(entry.get("id")) for entry in failures)
+        text = signed(f"refused by rules: {ids}\n" + format_failures(failures, board))
+        marker = f"refused by rules: {ids}"
+    else:
+        text = signed(
+            f"held outside the crew's rules: no rule of '{crew_name}' refuses this card now.\n"
+            f"  the state came from outside the crew — /crew doctor names the config, and the "
+            f"card's own events say what happened")
+        marker = "held outside the crew's rules"
+    if any(marker in comment for comment in comments_for(board, task_id)):
+        return
+    _run_kanban([_hermes_bin(), "kanban", "--board", board, "comment", task_id, text],
+                f"boundary note on {task_id}")
+
+
 def on_task_updated(task_id: str = "", board: str = "", changed_fields: Any = None,
                     **_: Any) -> None:
     """A body rewritten by something else is re-judged, and named when it no longer fits.
@@ -1486,7 +1533,7 @@ def on_task_updated(task_id: str = "", board: str = "", changed_fields: Any = No
     """
     note_hook("on_kanban_task_updated")
     fields = list(changed_fields or [])
-    if "body" not in fields:
+    if not fields:
         return
     board = board or locate_board(task_id) or ""
     if not board or not task_id:
@@ -1497,6 +1544,10 @@ def on_task_updated(task_id: str = "", board: str = "", changed_fields: Any = No
     crew_name, crew = match
     row = task_row(board, task_id)
     if not row:
+        return
+    if "status" in fields and str(row.get("status") or "") == "blocked":
+        explain_block(crew_name, crew, board, task_id, row)
+    if "body" not in fields:
         return
     card = card_view(row=row, board=board)
     failures = card_failures(crew_name, crew, card, board, seam="update")
