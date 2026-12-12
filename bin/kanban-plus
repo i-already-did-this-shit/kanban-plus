@@ -376,6 +376,59 @@ def survey(home: Path, on_row=None) -> list[dict]:
     return rows
 
 
+def migrate(home: Path, dry_run: bool, prune: bool = False) -> int:
+    """Bring what the plugin owns under <data home>/kanban-plus, and nothing else.
+
+    hooks.json stays where the runtime reads it, and the boards were never the plugin's. A dry run
+    says exactly what would move; an existing destination stops everything.
+    """
+    target = home / "kanban-plus"
+    moves = [
+        (home / "crews.json", target / "crews.json"),
+        (home / "kanban" / "crews-source.json", target / "source.json"),
+        (home / "kanban" / "crews-repo", target / "crews-repo"),
+        (home / "kanban" / "crews", target / "crews"),
+        (home / "kanban" / "update.json", target / "update.json"),
+    ]
+    existing = [(old, new) for old, new in moves if old.exists()]
+    if prune:
+        removed = []
+        for old, new in moves:
+            if old.exists() and new.exists():
+                shutil.rmtree(old) if old.is_dir() else old.unlink()
+                removed.append(str(old.relative_to(home)))
+        print("removed the old copies: " + ", ".join(removed) if removed
+              else "nothing left to prune")
+        return 0
+    if not existing:
+        print(f"nothing to move — {target} is already where this plugin writes")
+        return 0
+    clashes = [(old, new) for old, new in existing if new.exists()]
+    print(f"moving into {target}:")
+    for old, new in existing:
+        print(f"  {str(old.relative_to(home)):26s} → {new.relative_to(home)}"
+              + ("   REFUSED: already there" if new.exists() else ""))
+    if clashes:
+        print()
+        print("  nothing was moved: a destination already exists. Remove or merge it first.")
+        return 1
+    if dry_run:
+        print()
+        print("  nothing was done (--dry-run)")
+        return 0
+    target.mkdir(parents=True, exist_ok=True)
+    for old, new in existing:
+        new.parent.mkdir(parents=True, exist_ok=True)
+        if old.is_dir():
+            shutil.copytree(old, new)
+        else:
+            shutil.copy2(old, new)
+    print()
+    print(f"  copied {len(existing)} item(s) — the old ones stay, because a running gateway keeps the")
+    print("  module it loaded. After it restarts on the new code: kanban-plus migrate --prune")
+    return 0
+
+
 def status(home: Path) -> str:
     rows = survey(home)
     if not rows:
@@ -774,6 +827,10 @@ kanban-plus — installer, updater and doctor for the kanban-plus plugin
       gateway: a running process keeps the module it loaded. The installed copy of this tool is
       refreshed too — from <data home>/plugins/kanban-plus.
 
+  kanban-plus migrate [--dry-run]
+      Bring crews.json, the source, its clone, the crew homes and the update cache under
+      <data home>/kanban-plus/. hooks.json and the boards stay where the runtime reads them.
+
   kanban-plus uninstall --profiles a,b|all [--self] [--purge]
       Removes the code and turns the switch off. Crew files (crews.json, kanban/crews/) are not
       touched — they are what the crews wrote, not what was installed. --self also removes the
@@ -820,12 +877,16 @@ def main() -> int:
     parser.add_argument("--hooks", action="store_true")
     parser.add_argument("--crew", default="")
     parser.add_argument("--yes", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--prune", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
     args = parser.parse_args()
 
     home = Path(args.home).expanduser() if args.home else data_home()
     command = args.command or ("help" if args.help else "")
 
+    if command in {"migrate", "tidy"}:
+        return migrate(home, args.dry_run, args.prune)
     if command in {"help", "--help", "?"}:
         print(HELP)
         return 0

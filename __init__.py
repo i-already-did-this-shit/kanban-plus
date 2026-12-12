@@ -62,10 +62,24 @@ def data_home() -> Path:
     return Path(os.environ.get("HERMES_REAL_HOME") or "~").expanduser()
 
 
+def tool_home() -> Path:
+    """Everything this plugin keeps, in one directory — never inside the board\'s or the engine\'s."""
+    return data_home() / "kanban-plus"
+
+
+def _first(new: Path, old: Path) -> Path:
+    """New location when it exists, else the old one when that does, else the new one."""
+    if new.exists():
+        return new
+    return old if old.exists() else new
+
+
 def store_path() -> Path:
-    """The crew store: ``HERMES_CREW_FILE``, else ``<data home>/crews.json``."""
+    """The crew store: ``HERMES_CREW_FILE``, else ``<data home>/kanban-plus/crews.json``."""
     explicit = os.environ.get("HERMES_CREW_FILE")
-    return Path(explicit).expanduser() if explicit else data_home() / "crews.json"
+    if explicit:
+        return Path(explicit).expanduser()
+    return _first(tool_home() / "crews.json", data_home() / "crews.json")
 
 
 def boards_root() -> Path:
@@ -537,7 +551,7 @@ def crew_home(name: str) -> Path:
     crew works several projects, and rules living in one project's repo disappear — or worse,
     get rewritten — the day that project is archived or its branch moves.
     """
-    return data_home() / "kanban" / "crews" / name
+    return _first(tool_home() / "crews" / name, data_home() / "kanban" / "crews" / name)
 
 
 def default_rules_path(name: str) -> Path:
@@ -2173,7 +2187,7 @@ def hooks_report() -> str:
 
 
 def update_cache_path() -> Path:
-    return data_home() / "kanban" / "update.json"
+    return _first(tool_home() / "update.json", data_home() / "kanban" / "update.json")
 
 
 def read_update_cache() -> dict[str, Any]:
@@ -3070,7 +3084,7 @@ def source_path() -> Path:
     One file, one place, like the rules. It holds the repository and the branch — never a
     token: the plugin calls git, and git uses the credential helper this machine already has.
     """
-    return data_home() / "kanban" / "crews-source.json"
+    return _first(tool_home() / "source.json", data_home() / "kanban" / "crews-source.json")
 
 
 def load_source() -> dict[str, str]:
@@ -3092,7 +3106,9 @@ def save_source(data: dict[str, str]) -> None:
 def source_dir(source: dict[str, str]) -> Path:
     """The clone this machine keeps of the source. Derived, so it cannot point elsewhere."""
     declared = str(source.get("dir") or "").strip()
-    return Path(declared).expanduser() if declared else data_home() / "kanban" / "crews-repo"
+    if declared:
+        return Path(declared).expanduser()
+    return _first(tool_home() / "crews-repo", data_home() / "kanban" / "crews-repo")
 
 
 def gh_token() -> str:
