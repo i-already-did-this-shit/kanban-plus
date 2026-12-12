@@ -2066,5 +2066,100 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(len(calls), 1, calls)
 
 
+
+    # --- the body template, and proving it before the card exists
+
+    def _crew_with_template(self, template=None):
+        crew.save({"pay": {"profiles": ["exec", "lead"], "boards": ["default"]}})
+        home = crew.crew_home("pay")
+        home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": [
+            {"id": "kind-required", "assert": [{"body": "contains", "text": "kind="}],
+             "because": "a card says what it is", "fix": "add kind="},
+        ]}))
+        (home / "rounds.json").write_text(json.dumps({"require_round": True, "rounds": [
+            {"round": "execute", "artifact": "SUMMARY.md",
+             "green": {"to": "reviewer"}, "red": {"to": "author"}}]}))
+        if template is not None:
+            (home / "card.md").write_text(template)
+
+    def test_the_template_is_filled_with_what_the_plugin_knows(self):
+        self._crew_with_template(
+            "kind={{kind}} · round={{round}} · base={{base}}\n---\n{{artifact}}\n")
+        said = crew.handle_command("card pay --round execute --kind phase --base abc1234 "
+                                   "--assignee exec --board default")
+        self.assertIn("from the crew's own template", said)
+        self.assertIn("kind=phase · round=execute · base=abc1234", said)
+        self.assertIn("SUMMARY.md", said)
+
+    def test_an_unknown_placeholder_is_named(self):
+        self._crew_with_template("kind={{kind}} · {{premise}}\n")
+        said = crew.handle_command("card pay --round execute --kind phase --base abc")
+        self.assertIn("unknown placeholder {{premise}}", said)
+        self.assertIn("known: kind, round, artifact, board, assignee, base", said)
+
+    def test_a_placeholder_without_a_value_is_named(self):
+        self._crew_with_template("{{artifact}}\n")
+        # no --round: the template asks for an artifact the crew has no stage for
+        said = crew.handle_command("card pay --kind phase --base abc")
+        self.assertIn("{{artifact}} is in the template but has no value", said)
+
+    def test_without_a_template_the_first_line_still_comes(self):
+        self._crew_with_template()
+        said = crew.handle_command("card pay --round execute")
+        self.assertIn("first line of the body", said)
+
+    def test_check_proves_a_body_before_the_card_exists(self):
+        self._crew_with_template("kind={{kind}} · round={{round}}\n")
+        said = crew.handle_command("card pay --round execute --kind phase --base abc --check")
+        self.assertIn("would be created", said)
+        self.assertNotIn("REFUSED", said)
+
+    def test_check_refuses_a_body_that_breaks_a_rule(self):
+        self._crew_with_template("nothing useful here\n")
+        said = crew.handle_command("card pay --round execute --kind phase --base abc --check")
+        self.assertIn("would be REFUSED", said)
+        self.assertIn("kind-required", said)
+        self.assertIn("add kind=", said)
+
+    # --- retention, on demand
+
+    def _board_with_done(self, ages_days):
+        board = self.root / "kanban" / "boards" / "default"
+        board.mkdir(parents=True, exist_ok=True)
+        (board / "board.json").write_text(json.dumps({"slug": "default", "name": "d"}))
+        con = sqlite3.connect(self.root / "kanban.db")
+        con.execute("create table tasks (id text primary key, title text, body text, assignee text,"
+                    " created_by text, workspace_kind text, workspace_path text, branch_name text,"
+                    " max_runtime_seconds int, skills text, status text, created_at int,"
+                    " completed_at int)")
+        now = int(__import__("time").time())
+        for index, age in enumerate(ages_days):
+            con.execute("insert into tasks (id, title, body, status, created_at, completed_at)"
+                        " values (?, 't', 'b', 'done', ?, ?)",
+                        (f"t_{index}", now - age * 86400, now - age * 86400))
+        con.commit()
+        con.close()
+
+    def test_archive_dry_run_counts_what_it_would_move(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        self._board_with_done([1, 20, 40])
+        said = crew.handle_command("archive --older-than 14 --dry-run")
+        self.assertIn("would archive 2 card(s) older than 14 day(s)", said)
+        self.assertIn("default: 2 card(s)", said)
+
+    def test_archive_asks_for_the_window(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        said = crew.handle_command("archive")
+        self.assertIn("--older-than", said)
+        self.assertIn("usage:", said)
+
+    def test_archive_with_nothing_old_says_so(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        self._board_with_done([1, 2])
+        said = crew.handle_command("archive --older-than 14 --dry-run")
+        self.assertIn("nothing to archive", said)
+
+
 if __name__ == "__main__":
     unittest.main()

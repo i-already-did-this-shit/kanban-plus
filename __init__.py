@@ -1802,6 +1802,149 @@ def prior_refusals(board: str, task_id: str, ids: list[str]) -> dict[str, int]:
     return counts
 
 
+CARD_PLACEHOLDERS = ("kind", "round", "artifact", "board", "assignee", "base")
+
+
+def card_template_path(name: str) -> Path:
+    """The crew's own body template: ``<crew home>/card.md``. Prose and placeholders, nothing else."""
+    return crew_home(name) / "card.md"
+
+
+def card_base(board: str) -> str:
+    """The base a card should name now: the board's workdir, measured. Empty when it is not a repo."""
+    workdir = str((board_meta(board) or {}).get("default_workdir") or "").strip()
+    if not workdir or not Path(workdir).is_dir():
+        return ""
+    for ref in ("origin/master", "origin/main", "HEAD"):
+        code, out = _git(["rev-parse", "--short", ref], Path(workdir))
+        if code == 0 and out:
+            return out.strip().splitlines()[0]
+    return ""
+
+
+def render_card_body(name: str, crew: dict[str, Any], values: dict[str, str]) -> tuple[str, list[str]]:
+    """Fill the crew's template with what the plugin already knows. It substitutes; it invents nothing."""
+    path = card_template_path(name)
+    if not path.is_file():
+        return "", [f"this crew has no card template — write {path} with placeholders "
+                    f"({', '.join('{{' + p + '}}' for p in CARD_PLACEHOLDERS)})"]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return "", [f"{path}: {exc}"]
+
+    problems: list[str] = []
+    known = set(CARD_PLACEHOLDERS)
+    for token in re.findall(r"\{\{([a-z_]+)\}\}", text):
+        if token not in known:
+            problems.append(f"{path}: unknown placeholder {{{{{token}}}}} — known: "
+                            f"{', '.join(CARD_PLACEHOLDERS)}")
+    for token in CARD_PLACEHOLDERS:
+        if "{{" + token + "}}" in text and not str(values.get(token) or "").strip():
+            problems.append(f"{{{{{token}}}}} is in the template but has no value here — "
+                            f"give it with --{token}"
+                            + (" (or a round that declares an artifact)" if token == "artifact" else ""))
+    if problems:
+        return "", problems
+    rendered = text
+    for token in CARD_PLACEHOLDERS:
+        rendered = rendered.replace("{{" + token + "}}", str(values.get(token) or ""))
+    return rendered, []
+
+
+def card_with_body(name: str, crew: dict[str, Any], *, stage: str, kind: str, board: str,
+                   assignee: str, base: str) -> str:
+    """`/crew card`: the first line from the rules, then the crew's own template rendered."""
+    header = card_template(name, crew, stage)
+    table, _ = load_rounds(name)
+    artifact = ""
+    if stage and stage in table.get("rounds", {}):
+        artifact = str((table["rounds"][stage] or {}).get("artifact") or "")
+    values = {"kind": kind, "round": stage, "artifact": artifact, "board": board,
+              "assignee": assignee, "base": base}
+    body, problems = render_card_body(name, crew, values)
+    if problems:
+        lines = [header, "", "the body could not be assembled:"]
+        lines += [f"  - {problem}" for problem in problems]
+        lines += ["", f"  write the template: {card_template_path(name)}"]
+        return "\n".join(lines)
+    lines = [header, "", "body, from the crew's own template:"]
+    lines.append(body.rstrip())
+    return "\n".join(lines)
+
+
+def render_and_check(name: str, crew: dict[str, Any], *, stage: str, kind: str, board: str,
+                     assignee: str, base: str, created_by: str) -> str:
+    """`/crew card --check`: render, then run the crew's rules on the result before any card exists."""
+    table, _ = load_rounds(name)
+    artifact = str(((table.get("rounds", {}).get(stage) or {}) if stage else {}).get("artifact") or "")
+    values = {"kind": kind, "round": stage, "artifact": artifact, "board": board,
+              "assignee": assignee, "base": base}
+    body, problems = render_card_body(name, crew, values)
+    if problems:
+        return "the drafts cannot be checked:\n" + "\n".join(f"  - {p}" for p in problems)
+    card = {"id": "", "board": board, "title": "", "body": body, "assignee": assignee,
+            "created_by": created_by, "status": "ready", "workspace_kind": "", "workspace_path": "",
+            "branch_name": "", "skills": [], "max_runtime_seconds": None}
+    card["kind"] = card_kind(body)
+    card["round"] = card_round(body)
+    failures = card_failures(name, crew, card, board, seam="create")
+    if not failures:
+        return ("would be created on board '" + board + "': no rule refuses this body\n"
+                f"  the body this card would carry:\n\n{body.rstrip()}")
+    return ("would be REFUSED on board '" + board + "':\n"
+            + format_failures(failures, board) + "\n" + files_state(name, crew))
+
+
+def _cmd_archive(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
+    """`/crew archive --older-than <days> [--board <slug>] [--dry-run]` — done cards out of the way."""
+    days, problem = flag_value(parts, "--older-than")
+    if problem or not days:
+        return wrong("archive", "--older-than needs a number of days — e.g. --older-than 14")
+    try:
+        window = int(days)
+    except ValueError:
+        return wrong("archive", f"--older-than takes a number of days, not '{days}'")
+    if window < 0:
+        return wrong("archive", "--older-than takes a positive number of days")
+    board_flag, problem = flag_value(parts, "--board")
+    if problem:
+        return wrong("archive", problem + " — e.g. --board default")
+    dry = "--dry-run" in parts
+
+    boards = [board_flag] if board_flag else sorted({b for crew in crews.values()
+                                                     for b in (crew.get("boards") or [])})
+    if board_flag and board_flag not in boards:
+        known = sorted({b for crew in crews.values() for b in (crew.get("boards") or [])})
+        return wrong("archive", f"no crew of this machine owns board '{board_flag}' — "
+                                f"boards: {', '.join(known) or '(none)'}")
+
+    cutoff = time.time() - window * 86400
+    plan: dict[str, list[str]] = {}
+    for board in boards:
+        stale = [str(row.get("id")) for row in cards_in(board, ("done",), newest_first=False)
+                 if float(row.get("completed_at") or row.get("created_at") or 0) < cutoff]
+        if stale:
+            plan[board] = stale
+
+    total = sum(len(ids) for ids in plan.values())
+    if not total:
+        return f"nothing to archive: no done card older than {window} day(s)"
+    listing = "\n".join(f"  {board}: {len(ids)} card(s) — {', '.join(ids[:6])}"
+                         + (" …" if len(ids) > 6 else "") for board, ids in plan.items())
+    if dry:
+        return f"would archive {total} card(s) older than {window} day(s):\n{listing}\n" \
+               f"  run it: /crew archive --older-than {window}" + (f" --board {board_flag}" if board_flag else "")
+    done = 0
+    for board, ids in plan.items():
+        for start in range(0, len(ids), 50):
+            chunk = ids[start:start + 50]
+            _run_kanban([_hermes_bin(), "kanban", "--board", board, "archive", *chunk],
+                        f"archive of {len(chunk)} done card(s) on {board}")
+            done += len(chunk)
+    return f"archived {done} card(s) older than {window} day(s):\n{listing}"
+
+
 def card_template(name: str, crew: dict[str, Any], round_value: str = "") -> str:
     """The body's first line, assembled from what the crew's own rules require.
 
@@ -2390,7 +2533,8 @@ USAGE = (
     "  /crew return <name> card <profile> | off\n"
     "  /crew rules <name> [help | init | check | test <card.json|t_xxx> [--seam] ]\n"
     "  /crew rounds <name> [check]         the crew's stage table\n"
-    "  /crew card <name> [--round <x>]     the body's first line, assembled from the rules\n"
+    "  /crew card <name> [--round <x>] [--check]   the body: first line + the crew's card.md\n"
+    "  /crew archive --older-than <days> [--dry-run]   done cards out of the way\n"
     "  /crew status <name>                 its boards, by status and by stage\n"
     "  /crew help                          what a crew is, and what is enforced where\n"
     "  /crew doctor                        where the plugin is installed, and whether it works\n"
@@ -2417,7 +2561,9 @@ VERB_USAGE = {
     "rounds": "/crew rounds <crew> [check]  ·  /crew rounds help",
     "doctor": "/crew doctor",
     "update": "/crew update [apply]                 ·  is the checkout behind origin?",
-    "card": "/crew card <crew> [--round <stage>]      ·  the body's first line, from the rules",
+    "card": "/crew card <crew> [--round <stage>] [--kind x] [--base sha] [--assignee p] "
+            "[--board b] [--check]",
+    "archive": "/crew archive --older-than <days> [--board <slug>] [--dry-run]",
     "status": "/crew status <crew>                    ·  what is on its boards, by status and stage",
     "rm": "/crew rm <crew>",
     "source": "/crew source [<git-url> [--branch <name>] | off]",
@@ -2789,6 +2935,8 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
         if len(parts) < 3:
             return wrong("workers", "which crew, and who executes?")
         return _cmd_workers(crews, parts[1], parts[2])
+    if parts[0] == "archive":
+        return _cmd_archive(crews, parts)
     if parts[0] in {"status", "where"}:
         if len(parts) < 2:
             return wrong("status", "which crew? /crew status <crew>")
@@ -2798,15 +2946,28 @@ def _dispatch(command: str = "", args: Optional[dict] = None, **_: Any) -> str:
 
     if parts[0] in {"card", "template"}:
         if len(parts) < 2:
-            return wrong("card", "which crew? /crew card <crew> [--round <stage>]")
+            return wrong("card", "which crew? /crew card <crew> [--round <stage>] [--check]")
         name = parts[1]
         if name not in crews:
-            return f"crew '{name}' does not exist\n  crews: /crew list  ·  create: /crew new {name}"
-        stage = ""
-        if "--round" in parts:
-            index = parts.index("--round")
-            stage = parts[index + 1] if len(parts) > index + 1 else ""
-        return card_template(name, crews[name], stage)
+            return suggest_crew(name, crews)
+        crew = crews[name]
+        flags = {}
+        for flag in ("--round", "--kind", "--base", "--assignee", "--board", "--created-by"):
+            value, problem = flag_value(parts, flag)
+            if problem:
+                return wrong("card", problem + f" — e.g. {flag} <value>")
+            flags[flag] = value
+        board = flags["--board"] or str((crew.get("boards") or ["default"])[0])
+        assignee = flags["--assignee"] or ""
+        base = flags["--base"] or card_base(board)
+        if "--check" in parts:
+            return render_and_check(name, crew, stage=flags["--round"], kind=flags["--kind"],
+                                    board=board, assignee=assignee, base=base,
+                                    created_by=flags["--created-by"] or assignee)
+        if not card_template_path(name).is_file():
+            return card_template(name, crew, flags["--round"])
+        return card_with_body(name, crew, stage=flags["--round"], kind=flags["--kind"],
+                              board=board, assignee=assignee, base=base)
 
     if parts[0] in {"update", "upgrade"}:
         return update_status(apply=len(parts) > 1 and parts[1] in {"apply", "now", "do"})
