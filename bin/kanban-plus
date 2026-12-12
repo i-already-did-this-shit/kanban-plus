@@ -29,7 +29,7 @@ from pathlib import Path
 
 PLUGIN = "kanban-plus"
 DEFAULT_REPO = "https://github.com/i-already-did-this-shit/kanban-plus"
-GIT_TIMEOUT = 120
+GIT_TIMEOUT = 20   # local operations only; a stale mount must not cost minutes per profile
 
 
 # ---------------------------------------------------------------- where things are
@@ -346,21 +346,33 @@ def disable(name: str, profile: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------- the views
 
 
-def survey(home: Path) -> list[dict]:
-    """One row per profile: how the code reaches it and whether the switch is on."""
+def survey(home: Path, on_row=None) -> list[dict]:
+    """One row per profile: how the code reaches it and whether the switch is on.
+
+    `on_row` is called as each profile is measured, so a machine that stalls names the profile it
+    stalled on instead of printing nothing for five minutes.
+    """
     rows = []
     for name, path in profiles(home):
-        layout, target = placement(path)
-        enabled = enabled_from_config(path)
+        try:
+            layout, target = placement(path)
+            enabled = enabled_from_config(path)
+            rev = revision(target) if target and layout in {"link", "clone", "dir"} else ""
+        except OSError as exc:                       # a mount that goes away mid-walk
+            rows.append({"profile": name, "path": str(path), "layout": f"unreadable: {exc}",
+                         "target": "", "revision": "", "enabled": False, "switch_readable": True})
+            continue
         rows.append({
             "profile": name,
             "path": str(path),
             "layout": layout,
             "target": str(target) if target else "",
-            "revision": revision(target) if target and layout in {"link", "clone", "dir"} else "",
+            "revision": rev,
             "enabled": (enabled is not None and PLUGIN in enabled),
             "switch_readable": enabled is not None,
         })
+        if on_row is not None:
+            on_row(rows[-1])
     return rows
 
 
@@ -407,19 +419,20 @@ def status(home: Path) -> str:
 
 
 def doctor(home: Path) -> tuple[str, int]:
-    rows = survey(home)
-    if not rows:
-        return (f"no profiles found under {home} — set HERMES_REAL_HOME or run where `hermes` runs",
-                2)
+    width = max((len(name) for name, _ in profiles(home)), default=8)
     problems = 0
-    lines = [f"kanban-plus doctor — {home}", ""]
-    width = max(len(row["profile"]) for row in rows)
-    for row in rows:
+    print(f"kanban-plus doctor — {home}")
+    print()
+
+    def show(row: dict) -> None:
+        nonlocal problems
         notes = []
         if row["layout"] == "absent":
             notes.append("not installed")
         elif row["layout"] == "broken link":
             notes.append(f"link points nowhere: {row['target']}")
+        elif row["layout"].startswith("unreadable"):
+            notes.append(row["layout"])
         elif not row["switch_readable"]:
             notes.append("config.yaml unreadable — switch unknown")
         elif not row["enabled"]:
@@ -427,19 +440,23 @@ def doctor(home: Path) -> tuple[str, int]:
         if row["layout"] in {"link", "clone", "dir"} and not row["revision"]:
             notes.append("no revision (not a git checkout)")
         state = "ok" if not notes else "; ".join(notes)
-        broken = [note for note in notes if note != "not installed"]
-        if broken:
+        if [note for note in notes if note != "not installed"]:
             problems += 1
-        lines.append(f"  {row['profile']:{width}s}  {row['layout']:12s}  "
-                     f"{row['revision'] or '—':9s}  {state}")
-    lines.append("")
-    lines.append(f"  hooks: last activity {hooks_age(home)}"
-                 + ("  — nothing has fired yet" if hooks_age(home) == "never" else ""))
-    lines.append(f"  {len(rows)} profile(s) · {problems} with something to fix")
+        print(f"  {row['profile']:{width}s}  {row['layout']:12s}  "
+              f"{row['revision'] or '—':9s}  {state}", flush=True)
+
+    rows = survey(home, show)
+    if not rows:
+        return (f"no profiles found under {home} — set HERMES_REAL_HOME or run where `hermes` runs",
+                2)
+    print(flush=True)
+    age = hooks_age(home)
+    print(f"  hooks: last activity {age}" + ("  — nothing has fired yet" if age == "never" else ""))
+    print(f"  {len(rows)} profile(s) · {problems} with something to fix")
     if problems:
-        lines.append("  fix: kanban-plus install --profiles <the ones above>")
-    lines.append("  runtime side (hooks, crews, cards) lives in a session: /crew doctor")
-    return "\n".join(lines), (1 if problems else 0)
+        print("  fix: kanban-plus install --profiles <the ones above>")
+    print("  runtime side (hooks, crews, cards) lives in a session: /crew doctor")
+    return "", (1 if problems else 0)
 
 
 # ---------------------------------------------------------------- the acts
@@ -863,4 +880,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        # `kanban-plus doctor | head` is normal use; closing the reader is not an error.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        raise SystemExit(0)
