@@ -2174,6 +2174,15 @@ class RulesTest(unittest.TestCase):
         self.assertIn("would", said.lower())
         self.assertIn("kept", target.read_text())
 
+    def test_a_rehearsal_right_after_an_export_finds_nothing(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        home = crew.crew_home("pay"); home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": []}))
+        target = self.root / "bundles"
+        crew.handle_command(f"export pay --to {target}")
+        said = crew.handle_command(f"export pay --to {target} --dry-run")
+        self.assertIn("nothing would change", said, said)
+
     def test_export_refuses_to_overwrite_a_bundle_without_force(self):
         crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
         home = crew.crew_home("pay"); home.mkdir(parents=True, exist_ok=True)

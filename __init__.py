@@ -3691,8 +3691,24 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
         present = (sorted(str(item.relative_to(existing)) for item in existing.rglob("*")
                           if item.is_file()) if existing and existing.is_dir() else [])
         added = [name for name in files if name not in present]
-        changed = [name for name in files
-                   if name in present and (existing / name).read_bytes() != files[name].encode()]
+        def same(name: str) -> bool:
+            """Compare without the fields an export renews on purpose.
+
+            bundle.json carries exported_at, so a byte comparison would report a change on every
+            rehearsal — and a rehearsal that always finds something is not a rehearsal.
+            """
+            there = (existing / name).read_bytes()
+            if name != "bundle.json":
+                return there == files[name].encode()
+            try:
+                before, after = json.loads(there), json.loads(files[name])
+            except ValueError:
+                return there == files[name].encode()
+            before.pop("exported_at", None)
+            after.pop("exported_at", None)
+            return before == after
+
+        changed = [name for name in files if name in present and not same(name)]
         removed = [name for name in present if name not in files]
         lines = [f"{label}: {len(files)} file(s) · would write {len(added)}, change "
                  f"{len(changed)}, remove {len(removed)}"]
