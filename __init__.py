@@ -1712,15 +1712,18 @@ WHERE
 
 SHAPE
   {"rules": [
-     {"id": "no-git-add-dot",                       // unique; it is what the refusal lists first
+     {"id": "header-required",                      // unique; it is what the refusal lists first
       "scope": {"crew": "content",                 // crew  — every card of the crew
                 "creator": "lead",      // creator — only cards this profile created
                 "assignee": "writer"},  // assignee — only cards for this profile
-      "when": {"kind": "phase-round"},              // only cards whose body declares kind=
+      "when": {"kind": "example"},                  // only cards whose body declares kind=
       "assert": [ ... ],                            // all of them must hold
       "external": {"cmd": "./lint.sh", "timeout_seconds": 5, "cwd": "crew_home"},
       "because": "why this rule exists",            // shown to the agent
       "fix": "what to write instead"}]}             // shown to the agent
+
+  The values above are examples, not vocabulary: `kind` is whatever your crew writes in the
+  body, and the texts are whatever your cards must or must not say. The plugin knows none of it.
 
   scope fields combine as AND. `scope` and `when` absent means the rule applies to the crew.
   creator/assignee must be members of the crew (check refuses otherwise).
@@ -1735,8 +1738,8 @@ ASSERTS — every one of these is "the card must satisfy this"
   {"arg": "skills", "each": {"matches": "^agent-"}} every list entry matches
 
   {"body": "contains", "text": "aceite="}               the body MUST contain this text
-  {"body": "not_contains", "text": "git add ."}         the body MUST NOT contain this text
-  {"body": "regex", "pattern": "^kind=(plan|fix)",      the body must match;
+  {"body": "not_contains", "text": "TODO"}              the body MUST NOT contain this text
+  {"body": "regex", "pattern": "^kind=[a-z]+",          the body must match;
    "where": "first-line-block"}                         "anywhere" (default) or the first non-empty line
 
   {"count": "running_by_assignee", "lt": 2}             cards in running+ready for this assignee
@@ -2066,7 +2069,12 @@ def next_step(name: str, crew: dict[str, Any]) -> str:
                 f"  ·  or write {default_rules_path(name)}")
     if not crew_workers(crew):
         return f"next: /crew workers {name} <who executes>"
-    return f"next: /crew card {name}   (prints the first line your rules demand)"
+    if not card_template_path(name).is_file():
+        return (f"next: /crew card {name}   (the first line your rules demand)\n"
+                f"  then make it yours: write {card_template_path(name)} — the body, in your "
+                f"vocabulary, with {{{{kind}}}}, {{{{round}}}}, {{{{artifact}}}}, {{{{base}}}}")
+    return (f"next: /crew card {name} --check   (renders your template and proves it against "
+            f"the rules before the card exists)")
 
 
 def crew_warnings(name: str, crew: dict[str, Any]) -> list[str]:
@@ -2472,6 +2480,12 @@ CREWS — what a crew is, and what is enforced where
 A crew is a name, the profiles that belong to it, and the boards it owns. It adds no new
 structure: a Hermes board already is a project (its own DB, workspaces, dispatcher). A crew
 states which boards are its own and who may work them.
+
+WHO WRITES WHAT
+  The plugin lends the syntax: the seams (create, claim, complete, update), the rule shape, the
+  round table, the card template. The crew writes every value — its kinds, its stages, what an
+  artifact is called, what a card must say. Nothing here knows your project: two crews can want
+  opposite things and both be right, which is the point of a crew.
 
 STORE  <HERMES_REAL_HOME>/crews.json (0600) — never inside kanban.db, never inside a project.
   A board belongs to ONE crew. A board no crew claimed is inert: it takes no work.
