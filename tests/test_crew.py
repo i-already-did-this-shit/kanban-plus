@@ -2162,6 +2162,18 @@ class RulesTest(unittest.TestCase):
 
 
 
+    def test_a_dry_run_never_needs_a_decision(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        home = crew.crew_home("pay"); home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": []}))
+        crew.handle_command(f"export pay --to {self.root / 'bundles'}")
+        target = self.root / "bundles" / "pay" / "rules.json"
+        target.write_text('{"rules": [{"id": "kept"}]}')
+        said = crew.handle_command(f"export pay --to {self.root / 'bundles'} --dry-run")
+        self.assertNotIn("REFUSED", said)
+        self.assertIn("would", said.lower())
+        self.assertIn("kept", target.read_text())
+
     def test_export_refuses_to_overwrite_a_bundle_without_force(self):
         crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
         home = crew.crew_home("pay"); home.mkdir(parents=True, exist_ok=True)
