@@ -2161,5 +2161,21 @@ class RulesTest(unittest.TestCase):
         self.assertIn("nothing to archive", said)
 
 
+
+    def test_export_refuses_to_overwrite_a_bundle_without_force(self):
+        crew.save({"pay": {"profiles": ["exec"], "boards": ["default"]}})
+        home = crew.crew_home("pay"); home.mkdir(parents=True, exist_ok=True)
+        (home / "rules.json").write_text(json.dumps({"rules": []}))
+        first = crew.handle_command(f"export pay --to {self.root / 'bundles'}")
+        self.assertNotIn("REFUSED", first)
+        target = self.root / "bundles" / "pay" / "rules.json"
+        target.write_text('{"rules": [{"id": "local-edit"}]}')
+        said = crew.handle_command(f"export pay --to {self.root / 'bundles'}")
+        self.assertIn("REFUSED", said)
+        self.assertIn("--force", said)
+        self.assertIn("local-edit", target.read_text())
+        crew.handle_command(f"export pay --to {self.root / 'bundles'} --force")
+        self.assertNotIn("local-edit", target.read_text())
+
 if __name__ == "__main__":
     unittest.main()

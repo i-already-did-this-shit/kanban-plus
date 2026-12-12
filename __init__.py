@@ -2582,7 +2582,7 @@ VERB_USAGE = {
     "rm": "/crew rm <crew>",
     "source": "/crew source [<git-url> [--branch <name>] | off]",
     "check": "/crew check        ·  is the clone behind the source?",
-    "export": "/crew export <crew> [<member>] [--to <dir> | --push]",
+    "export": "/crew export <crew> [<member>] [--to <dir> | --push] [--force]",
     "import": "/crew import <dir> [--into <crew>] [--force]  ·  /crew import --pull [<crew>] "
               "(no name: every bundle)",
     "help": "/crew help",
@@ -3648,6 +3648,7 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
     if len(parts) > 2 and not parts[2].startswith("--"):
         member = parts[2]
     push = "--push" in parts
+    force = "--force" in parts
     target, problem = flag_value(parts, "--to")
     if problem:
         return wrong("export", problem + " — e.g. --to ~/bundles")
@@ -3665,11 +3666,25 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                     f"  look in {crew_home(name)}")
     slug = f"{name}-{member}" if member else name
 
+    existing = None
     if push:
         source = load_source()
         directory, error = ensure_clone(source)
         if error:
             return "REFUSED — " + error
+        existing = directory / slug
+    elif target:
+        existing = Path(target).expanduser() / slug
+    if existing is not None and existing.is_dir() and any(existing.iterdir()) and not force:
+        count = sum(1 for item in existing.rglob("*") if item.is_file())
+        return (f"REFUSED — a bundle for '{slug}' is already at {existing} ({count} file(s)).\n"
+                f"  exporting over it replaces it: /crew export {name}"
+                + (f" {member}" if member else "") + (" --push" if push else f" --to {target}")
+                + " --force\n"
+                + ("  or move the old one out of the source first — git keeps its history"
+                   if push else "  or write somewhere else: --to <another dir>"))
+
+    if push:
         write_bundle(files, directory / slug)
         code, out = run_git(["add", "-A"], directory)
         if code != 0:
