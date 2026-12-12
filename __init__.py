@@ -3704,8 +3704,9 @@ def _cmd_export(crews: dict[str, dict[str, Any]], parts: list[str]) -> str:
                 before, after = json.loads(there), json.loads(files[name])
             except ValueError:
                 return there == files[name].encode()
-            before.pop("exported_at", None)
-            after.pop("exported_at", None)
+            for field in ("exported_at", "plugin"):     # provenance, renewed by every export
+                before.pop(field, None)
+                after.pop(field, None)
             return before == after
 
         changed = [name for name in files if name in present and not same(name)]
