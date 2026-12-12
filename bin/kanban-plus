@@ -243,6 +243,70 @@ def refresh_self(home: Path) -> str:
     return f"self: refreshed from {source}"
 
 
+# ---------------------------------------------------------------- consent
+
+
+def where_data(home: Path) -> dict[str, int]:
+    """What a purge of the crews would destroy: crews registered, files written, boards involved."""
+    try:
+        data = json.loads((home / "crews.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = {}
+    crews = data.get("crews") if isinstance(data, dict) else {}
+    crews = crews if isinstance(crews, dict) else {}
+    files = 0
+    for slug in crews:
+        directory = home / "kanban" / "crews" / slug
+        if directory.is_dir():
+            files += sum(1 for item in directory.rglob("*") if item.is_file())
+    return {"crews": len(crews), "files": files,
+            "names": sorted(crews)[:6]}
+
+
+def confirm(question: str, word: str, assume_yes: bool, also: str = "") -> bool:
+    """A typed word for a destructive act, because a `y` is typed by reflex.
+
+    There is nobody to type when an agent calls this, so the act refuses rather than guess: a
+    script that can purge a machine with `--yes` is a script that will.
+    """
+    if assume_yes:
+        return True
+    if not sys.stdin.isatty():
+        print(f"  refused: no terminal to confirm in. Pass --yes to mean it.\n  {question}")
+        return False
+    print(f"  {question}")
+    if also:
+        print(f"  {also}")
+    try:
+        typed = input(f"  type '{word}' to continue: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    if typed != word:
+        print("  nothing was done.")
+        return False
+    return True
+
+
+def clean_clone(clone: Path) -> tuple[bool, str]:
+    """Is this copy safe to replace with a link? Only when nothing here lives anywhere else."""
+    code, out = run_git(["status", "--porcelain", "--untracked-files=normal"], clone)
+    if code != 0:
+        return False, "not a readable git checkout"
+    if out.strip():
+        first = out.strip().splitlines()[0]
+        return False, f"uncommitted or untracked files ({first})"
+    code, up = run_git(["rev-parse", "--abbrev-ref", "@{u}"], clone)
+    if code != 0:
+        return False, "no upstream to compare against — cannot prove nothing is lost"
+    code, out = run_git(["rev-list", "--count", "@{u}..HEAD"], clone)
+    if code != 0:
+        return False, "could not read its own history"
+    if out.strip() not in {"0", ""}:
+        return False, f"{out.strip()} commit(s) that never left this copy"
+    return True, ""
+
+
 # ---------------------------------------------------------------- running hermes
 
 
@@ -393,7 +457,8 @@ def parse_profiles(value: str, rows: list[dict]) -> list[str]:
 
 
 def install(home: Path, rows: list[dict], names: list[str], mode: str, repo: str,
-            reference: str, bin_target: Path | None) -> int:
+            reference: str, bin_target: Path | None, convert: bool, assume_yes: bool) -> int:
+    shared_target = home / "plugins" / PLUGIN
     if bin_target is None:
         print("  tool: left where it is (--no-bin)")
     else:
@@ -420,6 +485,49 @@ def install(home: Path, rows: list[dict], names: list[str], mode: str, repo: str
         source = None
 
     failed = 0
+    shared_real = Path(os.path.realpath(shared_target))
+    converting: list[tuple[str, Path]] = []
+    converted: set[str] = set()
+    for name in names:
+        row = next(item for item in rows if item["profile"] == name)
+        if mode == "link" and row["layout"] in {"clone", "dir"} and convert:
+            clone = Path(row["target"] or (Path(row["path"]) / "plugins" / PLUGIN))
+            if Path(os.path.realpath(clone)) == shared_real:
+                # The default profile lives at the data home: this copy *is* the shared checkout.
+                continue
+            converting.append((name, clone))
+    if converting:
+        print(f"  {len(converting)} profile(s) carry their own copy and would be replaced by a link:")
+        blocked = 0
+        for name, clone in converting:
+            ok, why = clean_clone(clone) if clone.is_dir() else (False, "not a directory")
+            if not ok:
+                print(f"    {name}: kept — {why}")
+                blocked += 1
+            else:
+                print(f"    {name}: {revision(clone)} — clean, same history as the shared checkout")
+        usable = len(converting) - blocked
+        if usable and confirm(f"replace {usable} clean copy(ies) with a link to {shared_target}?",
+                              "convert", assume_yes,
+                              "git keeps the history; a dirty or diverging copy is never touched."):
+            for name, clone in converting:
+                if not clean_clone(clone)[0]:
+                    continue
+                entry = Path(next(item for item in rows if item["profile"] == name)["path"]) \
+                    / "plugins" / PLUGIN
+                try:
+                    if clone.is_dir():
+                        shutil.rmtree(clone)
+                    entry.symlink_to(shared_target)
+                    converted.add(name)
+                    print(f"    {name}: linked")
+                except OSError as exc:
+                    print(f"    {name}: failed — {exc}")
+                    failed += 1
+        else:
+            failed += blocked + (0 if not usable else 1)
+        print()
+
     for name in names:
         row = next(item for item in rows if item["profile"] == name)
         path = Path(row["path"])
@@ -427,20 +535,25 @@ def install(home: Path, rows: list[dict], names: list[str], mode: str, repo: str
             entry = path / "plugins" / PLUGIN
             entry.parent.mkdir(parents=True, exist_ok=True)
             if entry.exists() and Path(os.path.realpath(entry)) == Path(os.path.realpath(source)):
-                # The default profile lives at the data home, so its plugins dir *is* the shared
-                # checkout: there is nothing to link, only a switch to turn.
+                # Either the profile already links here, or it is the default profile, whose
+                # plugins dir *is* the shared checkout: nothing to link, only a switch to turn.
                 ok, detail = enable(name, name)
-                print(f"  {name}: already at the shared checkout — "
+                what = "linked" if entry.is_symlink() else "already at the shared checkout"
+                print(f"  {name}: {what} — "
                       + ("enabled" if ok else f"switch did not turn ({detail})"))
                 failed += 0 if ok else 1
                 continue
-            if entry.is_symlink() or entry.exists():
-                if entry.is_symlink():
-                    entry.unlink()
-                else:
-                    print(f"  {name}: a real directory is there ({entry}) — left untouched")
-                    failed += 1
+            if entry.is_symlink():
+                if name in converted:
+                    continue          # already reported, and its switch is turned below
+                entry.unlink()
+            elif entry.exists():
+                if convert and name in converted:
                     continue
+                print(f"  {name}: a real directory is there ({entry}) — left untouched "
+                      f"(install --convert replaces only a clean copy)")
+                failed += 1
+                continue
             entry.symlink_to(source)
         else:
             code, out = run_hermes(["-p", name, "plugins", "install", repo, "--enable"])
@@ -499,12 +612,36 @@ def update(home: Path, rows: list[dict], names: list[str], refresh_tool: bool) -
 
 
 def uninstall(home: Path, rows: list[dict], names: list[str], remove_tool: bool,
-              bin_target: Path) -> int:
+              bin_target: Path, purge: bool, assume_yes: bool) -> int:
     failed = 0
+    installed = [name for name in names
+                 if next(item for item in rows if item["profile"] == name)["layout"] != "absent"]
+    if not installed:
+        print("  nothing installed in the named profiles")
+    else:
+        question = f"remove the code from {len(installed)} profile(s) and switch it off?"
+        detail = ("crew files stay where they are — they are what the crews wrote, "
+                  "not what was installed.")
+        if purge:
+            question = f"remove the code from {len(installed)} profile(s), hooks.json and the " \
+                       f"shared checkout?"
+        if not confirm(question, "uninstall", assume_yes, detail):
+            return 1
     if remove_tool:
         ok, detail = self_remove(bin_target)
         print(f"  tool: {detail}")
         failed += 0 if ok else 1
+    kept = where_data(home)
+    if purge:
+        hook_file = home / "kanban" / "hooks.json"
+        if hook_file.is_file():
+            hook_file.unlink()
+            print("  hooks.json: removed (the runtime writes it again on the next start)")
+        if shared_checkout_orphan(home, names):
+            target = home / "plugins" / PLUGIN
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+                print(f"  checkout: removed ({target})")
     for name in names:
         row = next(item for item in rows if item["profile"] == name)
         path = Path(row["path"])
@@ -519,7 +656,79 @@ def uninstall(home: Path, rows: list[dict], names: list[str], remove_tool: bool,
         ok, detail = disable(name, name)
         print(f"  {name}: removed" + ("" if ok else f" (switch not cleared: {detail})"))
         failed += 0 if ok else 1
+    print(f"  kept: {kept['crews']} crew(s), {kept['files']} file(s) under "
+          f"{home / 'kanban' / 'crews'} — purge --crews deletes them, nothing else does")
     return 1 if failed else 0
+
+
+def shared_checkout_orphan(home: Path, removed: list[str]) -> bool:
+    """True when no profile on this machine still points at the shared checkout."""
+    target = Path(os.path.realpath(home / "plugins" / PLUGIN))
+    for name, path in profiles(home):
+        if name in removed:
+            continue
+        layout, where = placement(path)
+        if where and Path(os.path.realpath(where)) == target:
+            return False
+    return True
+
+
+def purge_crews(home: Path, assume_yes: bool) -> int:
+    """Delete what the crews wrote. The only act here that cannot be undone."""
+    data = where_data(home)
+    if not data["crews"]:
+        print(f"  no crews registered in {home / 'crews.json'} — nothing to purge")
+        return 0
+    names = ", ".join(data["names"]) + (" …" if data["crews"] > len(data["names"]) else "")
+    if not confirm(f"delete {data['crews']} crew(s) and {data['files']} file(s)?",
+                   "purge", assume_yes,
+                   f"{names}\n  this is the only act in this tool that cannot be undone: rules, "
+                   f"rounds, card templates and crew scripts are yours, not installed files."):
+        return 1
+    registry = home / "crews.json"
+    if registry.is_file():
+        registry.unlink()
+    root = home / "kanban" / "crews"
+    if root.is_dir():
+        shutil.rmtree(root)
+    print(f"  purged: {data['crews']} crew(s), {data['files']} file(s)")
+    return 0
+
+
+def reset(home: Path, rows: list[dict], what: str, assume_yes: bool) -> int:
+    """Two resets, and neither restores a factory default — that does not exist."""
+    if what == "hooks":
+        hook_file = home / "kanban" / "hooks.json"
+        if not hook_file.is_file():
+            print(f"  nothing at {hook_file}")
+            return 0
+        if not confirm(f"remove {hook_file}?", "reset", assume_yes,
+                       "the runtime writes it again on the next start — this is safe."):
+            return 1
+        hook_file.unlink()
+        print("  hooks.json: removed")
+        return 0
+    if what.startswith("crew="):
+        name = what.split("=", 1)[1]
+        directory = home / "kanban" / "crews" / name
+        rules_file = directory / "rules.json"
+        if not directory.is_dir():
+            print(f"  no crew directory at {directory}")
+            return 1
+        try:
+            rules = json.loads(rules_file.read_text(encoding="utf-8")).get("rules") or []
+        except (OSError, ValueError):
+            rules = []
+        if not confirm(f"remove the rules of '{name}' ({len(rules)} rule(s) → none)?",
+                       name, assume_yes,
+                       "this does not restore a default — it removes what this crew declared, "
+                       "and every card will be accepted afterwards."):
+            return 1
+        rules_file.unlink(missing_ok=True)
+        print(f"  {name}: rules.json removed ({len(rules)} → 0); rounds.json and card.md untouched")
+        return 0
+    print("  reset takes --hooks or --crew <name>")
+    return 2
 
 
 HELP = """\
@@ -535,6 +744,9 @@ kanban-plus — installer, updater and doctor for the kanban-plus plugin
                       One place to update, every profile follows.
       clone:          `hermes -p <profile> plugins install <repo> --enable` per profile.
                       Independent copies; each one ages on its own.
+      --convert:      a profile that already carries its own clean copy is replaced by a link to
+                      the shared checkout. A copy with uncommitted files or commits that never
+                      left it is kept, named, and never touched.
       the tool:       this script is copied to where CLIs live on this OS — $XDG_BIN_HOME,
                       else ~/.local/bin (Windows: %LOCALAPPDATA%\\Programs\\kanban-plus).
                       --bin-dir overrides it; --no-bin leaves it where it is. It says plainly
@@ -545,10 +757,21 @@ kanban-plus — installer, updater and doctor for the kanban-plus plugin
       gateway: a running process keeps the module it loaded. The installed copy of this tool is
       refreshed too — from <data home>/plugins/kanban-plus.
 
-  kanban-plus uninstall --profiles a,b|all [--self]
+  kanban-plus uninstall --profiles a,b|all [--self] [--purge]
       Removes the code and turns the switch off. Crew files (crews.json, kanban/crews/) are not
       touched — they are what the crews wrote, not what was installed. --self also removes the
-      installed copy of this tool.
+      installed copy of this tool; --purge also removes hooks.json and the checkout that no
+      profile uses anymore. Asks first; --yes for scripts with no terminal.
+
+  kanban-plus purge --crews
+      Deletes crews.json and everything under kanban/crews/. Rules, rounds, card templates and
+      the crews' own scripts were written by people: this is the only act here that cannot be
+      undone, and it asks for the word 'purge'.
+
+  kanban-plus reset --hooks | --crew <name>
+      --hooks is safe: the runtime rewrites the file. --crew <name> deletes that crew's rules.json
+      after you type the crew's name — and it does not restore a default, it removes what the crew
+      declared, after which every card is accepted.
 
 HOW IT READS A MACHINE
   data home   the directory that holds profiles/ (HERMES_REAL_HOME, then HERMES_HOME, then ~)
@@ -574,6 +797,12 @@ def main() -> int:
     parser.add_argument("--bin-dir", default="")
     parser.add_argument("--no-bin", action="store_true")
     parser.add_argument("--self", action="store_true")
+    parser.add_argument("--convert", action="store_true")
+    parser.add_argument("--purge", action="store_true")
+    parser.add_argument("--crews", action="store_true")
+    parser.add_argument("--hooks", action="store_true")
+    parser.add_argument("--crew", default="")
+    parser.add_argument("--yes", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
     args = parser.parse_args()
 
@@ -600,7 +829,8 @@ def main() -> int:
             return 2
         target = None if args.no_bin else (
             Path(args.bin_dir).expanduser() if args.bin_dir else bin_dir())
-        return install(home, rows, names, args.mode, args.repo, args.ref, target)
+        return install(home, rows, names, args.mode, args.repo, args.ref, target,
+                       args.convert, args.yes)
     if command == "update":
         try:
             names = parse_profiles(args.profiles, rows)
@@ -615,7 +845,15 @@ def main() -> int:
             print(exc)
             return 2
         target = Path(args.bin_dir).expanduser() if args.bin_dir else bin_dir()
-        return uninstall(home, rows, names, args.self, target)
+        return uninstall(home, rows, names, args.self, target, args.purge, args.yes)
+    if command == "purge":
+        if not args.crews:
+            print("purge takes --crews (it deletes crews.json and kanban/crews/)")
+            return 2
+        return purge_crews(home, args.yes)
+    if command == "reset":
+        what = "hooks" if args.hooks else (f"crew={args.crew}" if args.crew else "")
+        return reset(home, rows, what, args.yes)
 
     close = [name for name in ("help", "doctor", "install", "update", "uninstall")
              if name.startswith(command)]

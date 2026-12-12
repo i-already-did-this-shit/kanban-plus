@@ -46,6 +46,11 @@ per profile, so `update` pulls once and every profile follows. `--mode clone` de
 its own. The default profile lives at the data home, so its plugins directory *is* that shared
 checkout: there is nothing to link there, only a switch.
 
+Machines that already have the plugin as one independent copy per profile are normalised with
+`install --mode link --convert`: a copy is replaced by a link only when it is clean and has no
+commit that never left it — otherwise it is kept, named, and left alone. Nothing is deleted by
+guessing.
+
 `doctor` reads a machine without touching it — layout, switch, revision and last hook activity per
 profile — and exits non-zero when something is installed but not working. The runtime side (hooks,
 crews, cards) is `/crew doctor` inside a session; this one cannot see it, and says so.
@@ -59,6 +64,14 @@ for p in <the profiles>; do
   hermes -p "$p" plugins enable kanban-plus
 done
 ```
+
+Removal comes in three depths, because three kinds of thing are involved: `uninstall` takes the
+code and the switch (recoverable from git), `uninstall --purge` also takes `hooks.json` and the
+checkout nothing points at anymore, and `purge --crews` deletes `crews.json` and `kanban/crews/` —
+the rules, rounds and templates people wrote, which nothing can rebuild. Each asks first, by typed
+word; with no terminal (an agent calling it) they refuse unless `--yes` says it meant it.
+`reset --crew <name>` removes one crew's `rules.json` and says what that really means: not a
+return to a default, but every card accepted from then on.
 
 Every crewmate needs it: each rule runs in a different process — the caller's for the assignee
 guard, the dispatcher's for the claim block, the worker's for the return card.
