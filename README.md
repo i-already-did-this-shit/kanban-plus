@@ -29,18 +29,35 @@ store), `<crew home>/` (rules, rounds, the crew's check), and `kanban/{hooks.jso
 
 ## Install
 
-Through the official installer — the checkout lands in the canonical plugin directory and stays
-updatable with `hermes plugins update`:
+Installing is an act from outside a profile: the code has to reach every profile that will run it,
+and each one has its own switch. `bin/kanban-plus` does that, and it is the only thing that does:
 
 ```bash
-hermes plugins install <repo url> --enable
+git clone <repo url> && cd kanban-plus
+./bin/kanban-plus                      # what this machine has, and what to do next
+./bin/kanban-plus install --profiles all
+./bin/kanban-plus doctor
+./bin/kanban-plus update
 ```
 
-A symlink works too, for working on the code in place:
+`install` defaults to **link** mode: one checkout at `<data home>/plugins/kanban-plus` and a symlink
+per profile, so `update` pulls once and every profile follows. `--mode clone` delegates to
+`hermes -p <profile> plugins install <repo> --enable` instead — independent copies, each aging on
+its own. The default profile lives at the data home, so its plugins directory *is* that shared
+checkout: there is nothing to link there, only a switch.
+
+`doctor` reads a machine without touching it — layout, switch, revision and last hook activity per
+profile — and exits non-zero when something is installed but not working. The runtime side (hooks,
+crews, cards) is `/crew doctor` inside a session; this one cannot see it, and says so.
+
+Doing it by hand still works, and is what the CLI automates:
 
 ```bash
-ln -s <checkout>/kanban-plus <hermes home>/profiles/<profile>/plugins/kanban-plus
-hermes -p <profile> plugins enable kanban-plus     # takes effect on the next session
+ln -s <checkout> <data home>/plugins/kanban-plus
+for p in <the profiles>; do
+  ln -sfn <data home>/plugins/kanban-plus <data home>/profiles/$p/plugins/kanban-plus
+  hermes -p "$p" plugins enable kanban-plus
+done
 ```
 
 Every crewmate needs it: each rule runs in a different process — the caller's for the assignee

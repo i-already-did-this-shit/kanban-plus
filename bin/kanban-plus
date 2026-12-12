@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""kanban-plus — installer, updater and doctor for the kanban-plus plugin.
+
+The plugin runs inside a profile: it enforces cards, and nothing else. Placing it on a machine is
+an act from outside — walking the profiles, deciding how the code gets there, turning the switch in
+each one. That is this tool, and only this tool.
+
+    kanban-plus                 what this machine has, and what to do next
+    kanban-plus doctor          per profile: layout, switch, revision, hook activity
+    kanban-plus install         place the code and enable it (--mode link|clone)
+    kanban-plus update          move the code forward
+    kanban-plus uninstall       remove it from the named profiles
+    kanban-plus help
+
+Reads are direct and fast (symlink target, config.yaml, git). Writes go through `hermes`, so the
+core stays the authority on what "enabled" means. No token, no network except git itself.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PLUGIN = "kanban-plus"
+DEFAULT_REPO = "https://github.com/i-already-did-this-shit/kanban-plus"
+GIT_TIMEOUT = 120
+
+
+# ---------------------------------------------------------------- where things are
+
+
+def _env(name: str) -> str:
+    return str(os.environ.get(name) or "").strip()
+
+
+def data_home() -> Path:
+    """The directory that holds `profiles/`. Same rule the plugin uses, for the same reason."""
+    explicit = _env("HERMES_REAL_HOME")
+    if explicit:
+        return Path(explicit).expanduser()
+    starts = []
+    if _env("HERMES_HOME"):
+        starts.append(Path(_env("HERMES_HOME")).expanduser())
+    starts.append(Path.home())
+    for start in starts:
+        for candidate in (start, *start.parents):
+            if (candidate / "profiles").is_dir():
+                return candidate
+    return Path.home() / ".hermes"
+
+
+def profiles(home: Path) -> list[tuple[str, Path]]:
+    """(name, path) for every profile on this machine, the default first.
+
+    The default profile lives at the data home itself — `profiles/default` does not exist, which is
+    the detail that made a plugin look for profiles in `/opt/profiles`.
+    """
+    found: list[tuple[str, Path]] = []
+    if (home / "config.yaml").is_file() or (home / "SOUL.md").is_file():
+        found.append(("default", home))
+    root = home / "profiles"
+    if root.is_dir():
+        for entry in sorted(root.iterdir()):
+            if not entry.is_dir() or entry.name.startswith((".", "_")):
+                continue
+            if (entry / "config.yaml").is_file() or (entry / "SOUL.md").is_file():
+                found.append((entry.name, entry))
+    return found
+
+
+def enabled_from_config(home: Path) -> list[str] | None:
+    """The `plugins.enabled` list in a profile's config.yaml, or None when it cannot be read.
+
+    Parsed by hand on purpose: `hermes -p X config get` costs ~14 seconds per profile on a
+    container, and a doctor that takes three minutes is a doctor nobody runs. The list is written
+    by Hermes with fixed indentation, and a miss is not silent — the caller cross-checks it against
+    the plugin directory.
+    """
+    path = home / "config.yaml"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    start = None
+    for index, line in enumerate(lines):
+        if line.rstrip() == "plugins:":
+            start = index
+            break
+    if start is None:
+        return []
+    inside = False
+    names: list[str] = []
+    for line in lines[start + 1:]:
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            break
+        stripped = line.strip()
+        depth = len(line) - len(line.lstrip())
+        if stripped.startswith("enabled:"):
+            rest = stripped[len("enabled:"):].strip()
+            if rest.startswith("["):
+                return [part.strip().strip("'\"") for part in rest.strip("[]").split(",")
+                        if part.strip()]
+            inside = True
+            continue
+        if inside:
+            if stripped.startswith("- ") and depth > 2:
+                names.append(stripped[2:].strip().strip("'\""))
+            elif depth <= 2:
+                break
+    return names
+
+
+def revision(directory: Path) -> str:
+    code, out = run_git(["rev-parse", "--short", "HEAD"], directory)
+    return out.strip().splitlines()[0] if code == 0 and out.strip() else ""
+
+
+def run_git(args: list[str], directory: Path) -> tuple[int, str]:
+    try:
+        done = subprocess.run(["git", *args], cwd=str(directory), capture_output=True, text=True,
+                              timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    return getattr(done, "returncode", 1), (getattr(done, "stdout", "") or
+                                            getattr(done, "stderr", "") or "").strip()
+
+
+def placement(profile_dir: Path) -> tuple[str, Path | None]:
+    """How the code reaches this profile: ('link', target), ('clone', path), ('dir', path) or none."""
+    entry = profile_dir / "plugins" / PLUGIN
+    if entry.is_symlink():
+        target = Path(os.path.realpath(entry))
+        return ("link", target) if target.exists() else ("broken link", target)
+    if entry.is_dir():
+        return ("clone" if (entry / ".git").is_dir() else "dir", entry)
+    return ("absent", None)
+
+
+def hooks_age(home: Path) -> str:
+    """The last time any hook of this plugin ran, as a rough age."""
+    try:
+        data = json.loads((home / "kanban" / "hooks.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "never"
+    stamps = [float(entry.get("at") or 0) for entry in data.values() if isinstance(entry, dict)]
+    last = max(stamps, default=0)
+    if not last:
+        return "never"
+    delta = max(int(time.time() - last), 0)
+    if delta < 90:
+        return f"{delta}s ago"
+    if delta < 5400:
+        return f"{delta // 60}m ago"
+    if delta < 172800:
+        return f"{delta // 3600}h ago"
+    return f"{delta // 86400}d ago"
+
+
+# ---------------------------------------------------------------- running hermes
+
+
+def hermes() -> str:
+    for candidate in (_env("HERMES_BIN"), shutil.which("hermes") or "", "/opt/hermes/bin/hermes"):
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return ""
+
+
+def run_hermes(args: list[str]) -> tuple[int, str]:
+    binary = hermes()
+    if not binary:
+        return 1, ("no `hermes` on this machine — set HERMES_BIN, or run this from a shell where "
+                   "it resolves")
+    try:
+        done = subprocess.run([binary, *args], capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 1, str(exc)
+    return getattr(done, "returncode", 1), (getattr(done, "stdout", "") or
+                                            getattr(done, "stderr", "") or "").strip()
+
+
+def enable(name: str, profile: str) -> tuple[bool, str]:
+    code, out = run_hermes(["-p", profile, "plugins", "enable", PLUGIN])
+    if code != 0:
+        first = out.splitlines()[-1] if out else "no output"
+        return False, first
+    return True, "enabled"
+
+
+def disable(name: str, profile: str) -> tuple[bool, str]:
+    code, out = run_hermes(["-p", profile, "plugins", "disable", PLUGIN])
+    return (code == 0, out.splitlines()[-1] if out else "")
+
+
+# ---------------------------------------------------------------- the views
+
+
+def survey(home: Path) -> list[dict]:
+    """One row per profile: how the code reaches it and whether the switch is on."""
+    rows = []
+    for name, path in profiles(home):
+        layout, target = placement(path)
+        enabled = enabled_from_config(path)
+        rows.append({
+            "profile": name,
+            "path": str(path),
+            "layout": layout,
+            "target": str(target) if target else "",
+            "revision": revision(target) if target and layout in {"link", "clone", "dir"} else "",
+            "enabled": (enabled is not None and PLUGIN in enabled),
+            "switch_readable": enabled is not None,
+        })
+    return rows
+
+
+def status(home: Path) -> str:
+    rows = survey(home)
+    if not rows:
+        return (f"no profiles found under {home}\n"
+                f"  this tool needs the Hermes data home: set HERMES_REAL_HOME, or run it where "
+                f"`hermes` runs")
+    installed = [row for row in rows if row["layout"] != "absent"]
+    enabled = [row for row in rows if row["enabled"]]
+    targets = sorted({row["target"] for row in installed if row["target"]})
+    revisions = sorted({row["revision"] for row in installed if row["revision"]})
+    if not installed:
+        layout = "absent"
+    elif len(targets) == 1:
+        layout = f"shared checkout at {targets[0]}  ({len(installed)} profile(s))"
+    else:
+        layout = f"{len(targets)} independent checkouts"
+
+    lines = [
+        "kanban-plus — installer and doctor",
+        "",
+        f"  data home   {home}",
+        f"  profiles    {len(rows)} found ({', '.join(row['profile'] for row in rows[:4])}"
+        + (", …" if len(rows) > 4 else "") + ")",
+        f"  install     {layout}",
+        f"  revision    {', '.join(revisions) if revisions else '—'}",
+        f"  enabled in  {len(enabled)}/{len(rows)}",
+        f"  hooks       last activity {hooks_age(home)}",
+        "",
+    ]
+    if not installed:
+        lines.append(f"  next        kanban-plus install --profiles all")
+    elif len(enabled) < len(rows):
+        missing = [row["profile"] for row in rows if not row["enabled"]]
+        lines.append(f"  next        enabled in {len(enabled)} of {len(rows)} — "
+                     f"switch on: {', '.join(missing[:4])}" + (" …" if len(missing) > 4 else ""))
+        lines.append(f"              kanban-plus install --profiles {','.join(missing[:3])}")
+    else:
+        lines.append("  next        kanban-plus doctor     what each profile has, and what is broken")
+        lines.append("              kanban-plus update     move the code forward")
+    return "\n".join(lines)
+
+
+def doctor(home: Path) -> tuple[str, int]:
+    rows = survey(home)
+    if not rows:
+        return (f"no profiles found under {home} — set HERMES_REAL_HOME or run where `hermes` runs",
+                2)
+    problems = 0
+    lines = [f"kanban-plus doctor — {home}", ""]
+    width = max(len(row["profile"]) for row in rows)
+    for row in rows:
+        notes = []
+        if row["layout"] == "absent":
+            notes.append("not installed")
+        elif row["layout"] == "broken link":
+            notes.append(f"link points nowhere: {row['target']}")
+        elif not row["switch_readable"]:
+            notes.append("config.yaml unreadable — switch unknown")
+        elif not row["enabled"]:
+            notes.append("installed but switched off")
+        if row["layout"] in {"link", "clone", "dir"} and not row["revision"]:
+            notes.append("no revision (not a git checkout)")
+        state = "ok" if not notes else "; ".join(notes)
+        broken = [note for note in notes if note != "not installed"]
+        if broken:
+            problems += 1
+        lines.append(f"  {row['profile']:{width}s}  {row['layout']:12s}  "
+                     f"{row['revision'] or '—':9s}  {state}")
+    lines.append("")
+    lines.append(f"  hooks: last activity {hooks_age(home)}"
+                 + ("  — nothing has fired yet" if hooks_age(home) == "never" else ""))
+    lines.append(f"  {len(rows)} profile(s) · {problems} with something to fix")
+    if problems:
+        lines.append("  fix: kanban-plus install --profiles <the ones above>")
+    lines.append("  runtime side (hooks, crews, cards) lives in a session: /crew doctor")
+    return "\n".join(lines), (1 if problems else 0)
+
+
+# ---------------------------------------------------------------- the acts
+
+
+def parse_profiles(value: str, rows: list[dict]) -> list[str]:
+    known = [row["profile"] for row in rows]
+    if not value or value == "all":
+        return known
+    wanted = [part.strip() for part in value.split(",") if part.strip()]
+    unknown = [name for name in wanted if name not in known]
+    if unknown:
+        raise ValueError(f"no such profile: {', '.join(unknown)}. Here: {', '.join(known)}")
+    return wanted
+
+
+def install(home: Path, rows: list[dict], names: list[str], mode: str, repo: str,
+            reference: str) -> int:
+    shared = home / "plugins" / PLUGIN
+    if mode == "link":
+        if not shared.exists():
+            shared.parent.mkdir(parents=True, exist_ok=True)
+            print(f"cloning {repo} into {shared} …")
+            code, out = run_git(["clone", repo, str(shared)], shared.parent)
+            if code != 0:
+                print(f"could not clone: {out}")
+                return 1
+        if reference:
+            code, out = run_git(["fetch", "--all", "--tags"], shared)
+            code, out = run_git(["checkout", reference], shared)
+            if code != 0:
+                print(f"could not check out {reference}: {out}")
+                return 1
+        source = shared
+    else:
+        source = None
+
+    failed = 0
+    for name in names:
+        row = next(item for item in rows if item["profile"] == name)
+        path = Path(row["path"])
+        if mode == "link":
+            entry = path / "plugins" / PLUGIN
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            if entry.exists() and Path(os.path.realpath(entry)) == Path(os.path.realpath(source)):
+                # The default profile lives at the data home, so its plugins dir *is* the shared
+                # checkout: there is nothing to link, only a switch to turn.
+                ok, detail = enable(name, name)
+                print(f"  {name}: already at the shared checkout — "
+                      + ("enabled" if ok else f"switch did not turn ({detail})"))
+                failed += 0 if ok else 1
+                continue
+            if entry.is_symlink() or entry.exists():
+                if entry.is_symlink():
+                    entry.unlink()
+                else:
+                    print(f"  {name}: a real directory is there ({entry}) — left untouched")
+                    failed += 1
+                    continue
+            entry.symlink_to(source)
+        else:
+            code, out = run_hermes(["-p", name, "plugins", "install", repo, "--enable"])
+            if code != 0:
+                print(f"  {name}: install failed — {(out.splitlines() or ['no output'])[-1]}")
+                failed += 1
+                continue
+        ok, detail = True, ""
+        if mode == "link":
+            ok, detail = enable(name, name)
+            if not ok:
+                print(f"  {name}: linked, but the switch did not turn — {detail}")
+                failed += 1
+                continue
+        print(f"  {name}: {detail}")
+    print()
+    print(f"{len(names) - failed} of {len(names)} profile(s) ready")
+    if failed:
+        return 1
+    print("  verify: kanban-plus doctor")
+    return 0
+
+
+def update(home: Path, rows: list[dict], names: list[str]) -> int:
+    done, stale, failed = 0, 0, 0
+    grouped: dict[Path, list[str]] = {}
+    for name in names:
+        row = next(item for item in rows if item["profile"] == name)
+        layout, target = placement(Path(row["path"]))
+        if layout not in {"link", "clone"} or target is None:
+            continue
+        grouped.setdefault(target, []).append(name)
+    for target, holders in grouped.items():
+        who = ", ".join(holders) if len(holders) < 4 else f"{len(holders)} profiles"
+        before = revision(target)
+        code, out = run_git(["pull", "--ff-only"], target)
+        after = revision(target)
+        if code != 0:
+            print(f"  {target}: pull failed — {(out.splitlines() or ['no output'])[-1]}")
+            failed += 1
+            continue
+        if before != after:
+            print(f"  {before} → {after}   ({who})")
+            done += 1
+        else:
+            print(f"  {before}   current ({who})")
+            stale += 1
+    print()
+    print(f"{done} updated · {stale} already current" + (f" · {failed} failed" if failed else ""))
+    if done:
+        print("  the code on disk changed. A running gateway keeps the module it loaded:")
+        print("  restart it (or the worker) before expecting the new revision in /crew doctor.")
+    return 1 if failed else 0
+
+
+def uninstall(home: Path, rows: list[dict], names: list[str]) -> int:
+    failed = 0
+    for name in names:
+        row = next(item for item in rows if item["profile"] == name)
+        path = Path(row["path"])
+        entry = path / "plugins" / PLUGIN
+        if entry.is_symlink():
+            entry.unlink()
+        elif entry.is_dir():
+            shutil.rmtree(entry)
+        else:
+            print(f"  {name}: nothing there")
+            continue
+        ok, detail = disable(name, name)
+        print(f"  {name}: removed" + ("" if ok else f" (switch not cleared: {detail})"))
+        failed += 0 if ok else 1
+    return 1 if failed else 0
+
+
+HELP = """\
+kanban-plus — installer, updater and doctor for the kanban-plus plugin
+
+  kanban-plus                       what this machine has, and what to do next
+  kanban-plus help                  this page
+  kanban-plus doctor                per profile: layout, switch, revision, hook activity
+
+  kanban-plus install [--profiles all|a,b] [--mode link|clone] [--repo <url>] [--ref <sha>]
+      link (default): one checkout at <data home>/plugins/kanban-plus, a symlink per profile.
+                      One place to update, every profile follows.
+      clone:          `hermes -p <profile> plugins install <repo> --enable` per profile.
+                      Independent copies; each one ages on its own.
+
+  kanban-plus update [--profiles all|a,b]
+      Pulls each checkout and says the revision it moved from and to. It does not restart the
+      gateway: a running process keeps the module it loaded.
+
+  kanban-plus uninstall --profiles a,b|all
+      Removes the code and turns the switch off. Nothing else is touched.
+
+HOW IT READS A MACHINE
+  data home   the directory that holds profiles/ (HERMES_REAL_HOME, then HERMES_HOME, then ~)
+  profiles    the data home itself is `default`; every dir under profiles/ with a config.yaml
+  switch      plugins.enabled in <profile>/config.yaml, read directly — writes go through hermes
+  layout      symlink (link), git dir (clone), plain dir, or absent
+
+WHAT THIS TOOL IS NOT
+  It does not evaluate rules, read cards or talk to a board. That is the plugin's work, and the
+  runtime view of it is `/crew doctor` inside a session.
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="kanban-plus", add_help=False)
+    parser.add_argument("command", nargs="?", default="")
+    parser.add_argument("--profiles", default="")
+    parser.add_argument("--mode", default="link", choices=["link", "clone"])
+    parser.add_argument("--repo", default=DEFAULT_REPO)
+    parser.add_argument("--ref", default="")
+    parser.add_argument("--home", default="")
+    parser.add_argument("-h", "--help", action="store_true")
+    args = parser.parse_args()
+
+    home = Path(args.home).expanduser() if args.home else data_home()
+    command = args.command or ("help" if args.help else "")
+
+    if command in {"help", "--help", "?"}:
+        print(HELP)
+        return 0
+    if not command:
+        print(status(home))
+        return 0
+
+    rows = survey(home)
+    if command == "doctor":
+        text, code = doctor(home)
+        print(text)
+        return code
+    if command == "install":
+        try:
+            names = parse_profiles(args.profiles, rows)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        return install(home, rows, names, args.mode, args.repo, args.ref)
+    if command == "update":
+        try:
+            names = parse_profiles(args.profiles, rows)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        return update(home, rows, names)
+    if command == "uninstall":
+        try:
+            names = parse_profiles(args.profiles, rows)
+        except ValueError as exc:
+            print(exc)
+            return 2
+        return uninstall(home, rows, names)
+
+    close = [name for name in ("help", "doctor", "install", "update", "uninstall")
+             if name.startswith(command)]
+    hint = f" — did you mean '{close[0]}'?" if close else ""
+    print(f"unknown command '{command}'{hint}\n\n{HELP}")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
