@@ -164,6 +164,85 @@ def hooks_age(home: Path) -> str:
     return f"{delta // 86400}d ago"
 
 
+# ---------------------------------------------------------------- the tool itself
+
+
+def bin_dir() -> Path:
+    """Where a user's CLIs live on this OS — never inside a checkout, never inside a project."""
+    custom = _env("KANBAN_PLUS_BIN_DIR")
+    if custom:
+        return Path(custom).expanduser()
+    xdg = _env("XDG_BIN_HOME")
+    if xdg:
+        return Path(xdg).expanduser()
+    if os.name == "nt":
+        base = _env("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "Programs" / PLUGIN
+    return Path.home() / ".local" / "bin"
+
+
+def on_path(directory: Path) -> bool:
+    target = os.path.realpath(directory)
+    for entry in _env("PATH").split(os.pathsep):
+        if entry and os.path.realpath(Path(entry).expanduser()) == target:
+            return True
+    return False
+
+
+def self_install(directory: Path) -> tuple[bool, str]:
+    """Put this tool where CLIs live and report whether the shell can find it.
+
+    The copy is what runs; the checkout is only the source. That is why `update` refreshes the
+    installed copy too — a tool that only works from the directory it manages is a tool that
+    disappears the day the directory moves.
+    """
+    source = Path(os.path.realpath(__file__))
+    destination = directory / PLUGIN
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        if destination.exists() and Path(os.path.realpath(destination)) == source:
+            return (True, f"already installed at {destination}")
+        if destination.exists() and destination.is_symlink():
+            destination.unlink()
+        body = source.read_bytes()
+        destination.write_bytes(body)
+        destination.chmod(0o755)
+    except OSError as exc:
+        return False, f"{directory}: {exc}"
+    hint = "" if on_path(directory) else (f" — {directory} is not on PATH; add it: "
+                                          f'export PATH="{directory}:$PATH"')
+    return True, f"installed at {destination}{hint}"
+
+
+def self_remove(directory: Path) -> tuple[bool, str]:
+    destination = directory / PLUGIN
+    if not destination.exists() and not destination.is_symlink():
+        return True, "nothing there"
+    try:
+        destination.unlink()
+    except OSError as exc:
+        return False, str(exc)
+    return True, f"removed {destination}"
+
+
+def refresh_self(home: Path) -> str:
+    """Pull the installed copy forward from the shared checkout, when there is one."""
+    source = home / "plugins" / PLUGIN / "bin" / PLUGIN
+    destination = bin_dir() / PLUGIN
+    if not source.is_file():
+        return "self: no shared checkout to refresh from"
+    if not destination.exists():
+        return "self: not installed — kanban-plus install --bin-dir <dir>"
+    try:
+        if source.read_bytes() == destination.read_bytes():
+            return "self: current"
+        destination.write_bytes(source.read_bytes())
+        destination.chmod(0o755)
+    except OSError as exc:
+        return f"self: {exc}"
+    return f"self: refreshed from {source}"
+
+
 # ---------------------------------------------------------------- running hermes
 
 
@@ -314,7 +393,13 @@ def parse_profiles(value: str, rows: list[dict]) -> list[str]:
 
 
 def install(home: Path, rows: list[dict], names: list[str], mode: str, repo: str,
-            reference: str) -> int:
+            reference: str, bin_target: Path | None) -> int:
+    if bin_target is None:
+        print("  tool: left where it is (--no-bin)")
+    else:
+        ok, detail = self_install(bin_target)
+        print(f"  tool: {detail}" if ok else f"  tool: NOT installed — {detail}")
+        print()
     shared = home / "plugins" / PLUGIN
     if mode == "link":
         if not shared.exists():
@@ -379,7 +464,7 @@ def install(home: Path, rows: list[dict], names: list[str], mode: str, repo: str
     return 0
 
 
-def update(home: Path, rows: list[dict], names: list[str]) -> int:
+def update(home: Path, rows: list[dict], names: list[str], refresh_tool: bool) -> int:
     done, stale, failed = 0, 0, 0
     grouped: dict[Path, list[str]] = {}
     for name in names:
@@ -403,6 +488,8 @@ def update(home: Path, rows: list[dict], names: list[str]) -> int:
         else:
             print(f"  {before}   current ({who})")
             stale += 1
+    if refresh_tool:
+        print(f"  {refresh_self(home)}")
     print()
     print(f"{done} updated · {stale} already current" + (f" · {failed} failed" if failed else ""))
     if done:
@@ -411,8 +498,13 @@ def update(home: Path, rows: list[dict], names: list[str]) -> int:
     return 1 if failed else 0
 
 
-def uninstall(home: Path, rows: list[dict], names: list[str]) -> int:
+def uninstall(home: Path, rows: list[dict], names: list[str], remove_tool: bool,
+              bin_target: Path) -> int:
     failed = 0
+    if remove_tool:
+        ok, detail = self_remove(bin_target)
+        print(f"  tool: {detail}")
+        failed += 0 if ok else 1
     for name in names:
         row = next(item for item in rows if item["profile"] == name)
         path = Path(row["path"])
@@ -438,23 +530,32 @@ kanban-plus — installer, updater and doctor for the kanban-plus plugin
   kanban-plus doctor                per profile: layout, switch, revision, hook activity
 
   kanban-plus install [--profiles all|a,b] [--mode link|clone] [--repo <url>] [--ref <sha>]
+                      [--bin-dir <dir> | --no-bin]
       link (default): one checkout at <data home>/plugins/kanban-plus, a symlink per profile.
                       One place to update, every profile follows.
       clone:          `hermes -p <profile> plugins install <repo> --enable` per profile.
                       Independent copies; each one ages on its own.
+      the tool:       this script is copied to where CLIs live on this OS — $XDG_BIN_HOME,
+                      else ~/.local/bin (Windows: %LOCALAPPDATA%\\Programs\\kanban-plus).
+                      --bin-dir overrides it; --no-bin leaves it where it is. It says plainly
+                      when that directory is not on PATH.
 
-  kanban-plus update [--profiles all|a,b]
+  kanban-plus update [--profiles all|a,b] [--no-bin]
       Pulls each checkout and says the revision it moved from and to. It does not restart the
-      gateway: a running process keeps the module it loaded.
+      gateway: a running process keeps the module it loaded. The installed copy of this tool is
+      refreshed too — from <data home>/plugins/kanban-plus.
 
-  kanban-plus uninstall --profiles a,b|all
-      Removes the code and turns the switch off. Nothing else is touched.
+  kanban-plus uninstall --profiles a,b|all [--self]
+      Removes the code and turns the switch off. Crew files (crews.json, kanban/crews/) are not
+      touched — they are what the crews wrote, not what was installed. --self also removes the
+      installed copy of this tool.
 
 HOW IT READS A MACHINE
   data home   the directory that holds profiles/ (HERMES_REAL_HOME, then HERMES_HOME, then ~)
   profiles    the data home itself is `default`; every dir under profiles/ with a config.yaml
   switch      plugins.enabled in <profile>/config.yaml, read directly — writes go through hermes
   layout      symlink (link), git dir (clone), plain dir, or absent
+  bin         $XDG_BIN_HOME, else ~/.local/bin, else %LOCALAPPDATA%\\Programs\\kanban-plus
 
 WHAT THIS TOOL IS NOT
   It does not evaluate rules, read cards or talk to a board. That is the plugin's work, and the
@@ -470,6 +571,9 @@ def main() -> int:
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--ref", default="")
     parser.add_argument("--home", default="")
+    parser.add_argument("--bin-dir", default="")
+    parser.add_argument("--no-bin", action="store_true")
+    parser.add_argument("--self", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
     args = parser.parse_args()
 
@@ -494,21 +598,24 @@ def main() -> int:
         except ValueError as exc:
             print(exc)
             return 2
-        return install(home, rows, names, args.mode, args.repo, args.ref)
+        target = None if args.no_bin else (
+            Path(args.bin_dir).expanduser() if args.bin_dir else bin_dir())
+        return install(home, rows, names, args.mode, args.repo, args.ref, target)
     if command == "update":
         try:
             names = parse_profiles(args.profiles, rows)
         except ValueError as exc:
             print(exc)
             return 2
-        return update(home, rows, names)
+        return update(home, rows, names, refresh_tool=not args.no_bin)
     if command == "uninstall":
         try:
             names = parse_profiles(args.profiles, rows)
         except ValueError as exc:
             print(exc)
             return 2
-        return uninstall(home, rows, names)
+        target = Path(args.bin_dir).expanduser() if args.bin_dir else bin_dir()
+        return uninstall(home, rows, names, args.self, target)
 
     close = [name for name in ("help", "doctor", "install", "update", "uninstall")
              if name.startswith(command)]
